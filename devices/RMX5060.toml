@@ -49,7 +49,7 @@ diagonal = 6.78
 # the touchscreen's oplus_bsp_synaptics_tcm2, the display's mediatek-drm and
 # panel modules and the motor's aw8697 among them. Nothing has to be loaded
 # here, and nothing here is on a partition the phone may not have.
-sources = ["vendor_boot"]
+sources = ["vendor_boot", "vendor_dlkm", "vendor", "system_dlkm"]
 # The secure world's node comes from a module the first stage loads as a
 # recovery does; asking for it again costs nothing and holds nothing up.
 load = ["mcDrvModule-ffa"]
@@ -68,10 +68,120 @@ load = ["mcDrvModule-ffa"]
 vibrator = { dir = "/sys/class/leds/vibrator", duration = "oplus_duration", brightness = "oplus_brightness", activate = "oplus_activate", click_ms = 25, tick_ms = 8 }
 strength = { lightest = 0.25, strongest = 1.0 }
 
-# TODO: [wlan], [update], [logd]: the WLAN's modules are in vendor_dlkm, its
-# firmware and its supplicant's libraries on the vendor partition, and the
-# logd that a recovery of our own carries needs none of the installed
-# system's libraries. None of them is made to work without super yet.
+# The recovery's own copy of the programs that keep the phone's keys, and of
+# the secure world's drivers, run where the phone's own partitions say
+# nothing of theirs: the data partition opens on a phone whose vendor or odm
+# partition will not mount. The files are the phone's own, kept beside the
+# manifest that puts them in the recovery; each program is given the copy of
+# the libraries it names that the recovery carries beside them.
+[[keys.fallback]]
+path = "skyward/keys/bin/mcDriverDaemon"
+args = ["--P1", "/mnt/vendor/persist/mcRegistry", "-r", "skyward/keys/mcRegistry/06090000000000000000000000000000.drbin", "-r", "skyward/keys/mcRegistry/020f0000000000000000000000000000.drbin", "-r", "skyward/keys/mcRegistry/05120000000000000000000000000001.drbin", "-r", "skyward/keys/mcRegistry/40188311faf343488db888ad39496f9a.drbin", "-r", "skyward/keys/mcRegistry/5020170115e016302017012521300000.drbin", "-r", "skyward/keys/mcRegistry/07210000000000000000000000000000.drbin", "-r", "skyward/keys/mcRegistry/09070000000000000000000000000000.drbin"]
+libraries = ["/skyward/keys/lib"]
+user = "system"
+groups = ["system"]
+ready_property = "ro.vendor.trustonic.ready"
+
+[[keys.fallback]]
+path = "skyward/keys/bin/android.hardware.security.keymint@3.0-service.trustonic"
+libraries = ["/skyward/keys/lib"]
+user = "system"
+groups = ["system"]
+ready_service = "android.hardware.security.keymint.IKeyMintDevice/default"
+registers = [
+    "android.hardware.security.keymint.IRemotelyProvisionedComponent/default",
+    "android.hardware.security.secureclock.ISecureClock/default",
+    "android.hardware.security.sharedsecret.ISharedSecret/default",
+]
+
+[[keys.fallback]]
+path = "skyward/keys/bin/android.hardware.gatekeeper-service.trustonic"
+libraries = ["/skyward/keys/lib"]
+user = "system"
+groups = ["system"]
+ready_service = "android.hardware.gatekeeper.IGatekeeper/default"
+
+# The WLAN is MediaTek's: the chip's drivers are in vendor_dlkm and its
+# firmware on the vendor partition, both of which a recovery mounts before
+# the pages come up, and the phone's own wpa_supplicant serves the interface
+# the driver makes. The modules the driver needs are named; what they depend
+# on is loaded from the same folder's modules.dep, and one the kernel
+# already has is passed over. The PCIe controller the chip is on is one of
+# the recovery's own modules, kept in the image's platform fragment: the
+# chip is reached through it, and the driver finds no port without it.
+#
+# The SCP's module is not named, and must not be: its probe fails in a
+# recovery (1c400000.scp returns -22, the node wanting what only the boot
+# chain gives it), and its init then reads a region nothing filled, which
+# ends the kernel. The phone's own connectivity rules load no SCP either:
+# the chip is taken up by conninfra_loader, below.
+[wlan]
+# Only what the chip's power program speaks through, the host bridge the chip
+# answers on, and the kernel's own Bluetooth stack the chip's Bluetooth driver
+# is built on: the phone's own rules load these before it, the first stage
+# taking the bridge from the platform ramdisk's own list. The stack is the one
+# in system_dlkm, and the driver will not load without it: its five calls into
+# the HCI core are unknown symbols, which the kernel reports as the module
+# itself being absent.
+modules = ["rfkill", "bluetooth", "connfem", "connadp", "conninfra", "pcie-mediatek-gen3"]
+# The phone's own program that powers the connectivity subsystem the chip
+# hangs on: it is what the kernel's commands to the chip go through, and it
+# says the chip is ready in a property its own rules wait on.
+helpers = [
+    { path = "/vendor/bin/conninfra_loader", oneshot = true },
+]
+# The driver and the node its firmware comes through are loaded only then,
+# as the phone's rules load them on that property and not before: loaded
+# earlier they find no chip and make no interface.
+# The host bridge was taken by the first stage, before the chip it answers
+# on was powered: the module is taken out here and put in again with the
+# ones below, so the bridge probes once more and finds the link.
+reload = ["pcie_mediatek_gen3"]
+late_modules = [
+    "phy-mtk-pcie",
+    "pcie-mediatek-gen3",
+    "wmt_chrdev_wifi_connac3",
+    "wlan_drv_gen4m_6989_6639",
+]
+# The program that waits for that node and drives the firmware behind it,
+# which the phone's rules start at boot and which finds nothing until the
+# driver has made it.
+late_helpers = [
+    { path = "/vendor/bin/wlan_assistant", user = "wifi", groups = ["system", "gps", "inet"] },
+]
+# The chip's calibration data, which the driver must be handed before it will
+# power the chip: the phone's own program sends it through the node the driver
+# makes, and a driver that never got it refuses every write to that node.
+# The file is not a whole number of 256-byte blocks, and its last two bytes
+# are dropped, as the phone's own program drops them.
+nvram = { partition = "nvdata", path = "/APCFG/APRDEB/WIFI", node = "/dev/wmtWifi", header = "WR-BUF:NVRAM" }
+# The chip's Bluetooth half: the connectivity driver calibrates the chip only
+# once both halves have registered with it, and the WLAN driver powers nothing
+# until that calibration has run. The UART Bluetooth driver registers only when
+# a port is handed the line it registered with the tty core: the line it calls
+# n_mtk, which the core numbers 16, as the phone's own Bluetooth stack hands
+# it. What the core lists is read first, so a kernel that numbers it otherwise
+# is still handed over.
+bluetooth = { module = "btmtk_uart_unify", ports = ["/dev/ttyS3", "/dev/ttyS2"], line = 16 }
+# The chip is switched on through the node its character driver makes, as the
+# phone's WiFi service does it: nothing else in a recovery asks for WiFi to be
+# turned on, and a chip that is never switched on answers on no bus at all.
+# The driver that answers that ask powers the connectivity subsystem the chip
+# hangs on, then takes its own port on the host bridge out and puts it in
+# again (glBusFuncOn calls mtk_pcie_remove_port, then mtk_pcie_probe_port), so
+# the bridge trains once more against a chip that is up by then. Nothing here
+# has to put the bridge in again, and nothing here can: the bridge's module is
+# one the driver holds a reference to, so it cannot be taken out while the
+# driver is in.
+writes = [{ path = "/dev/wmtWifi", value = "1" }]
+interface = "wlan0"
+supplicant = "/vendor/bin/hw/wpa_supplicant"
+libraries = ["/vendor/lib64", "/system/lib64"]
+service = "android.hardware.wifi.supplicant.ISupplicant/default"
+probe = "http://connectivitycheck.gstatic.com/generate_204"
+
+# TODO: [update]: where the maker answers which build is the newest is not
+# known for ColorOS, and the one Skyward asks is Xiaomi's.
 
 # The secure world is Trustonic's. Its daemon must be running before the key
 # service, which the recovery reads out of the phone's own partitions: the

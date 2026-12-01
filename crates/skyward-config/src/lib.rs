@@ -74,6 +74,10 @@ pub struct DeviceConfig {
     pub wipe: Wipe,
     #[serde(default)]
     pub backup: Backup,
+    /// The programs that keep the phone's keys, as the recovery's own copy
+    /// of them, run where the phone's own partitions say nothing of theirs.
+    #[serde(default)]
+    pub keys: Keys,
     /// The phone's WLAN, on phones whose driver the recovery brings up.
     #[serde(default)]
     pub wlan: Option<Wlan>,
@@ -99,6 +103,18 @@ pub struct Stock {
     pub recovery: String,
 }
 
+/// The recovery's own copy of the programs that keep the phone's keys, and
+/// of the secure world's drivers: a recovery that carries them opens the
+/// data partition on a phone whose partitions say nothing of its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Keys {
+    /// The programs, in the order they start, each as a service of the
+    /// phone's own: where its file is in the recovery, what it is given, and
+    /// which service it registers.
+    #[serde(default)]
+    pub fallback: Vec<Service>,
+}
+
 /// What brings the phone's WLAN up inside a recovery, which loads none of
 /// it: the driver, what it reads as it starts, and the phone's own
 /// wpa_supplicant, which joins networks.
@@ -114,6 +130,41 @@ pub struct Wlan {
     /// where the loader looks in a recovery.
     #[serde(default)]
     pub firmware: Vec<Firmware>,
+    /// The chip's calibration data, which the driver must be given before it
+    /// will power the chip: the driver keeps a switch for it, and only once
+    /// it has the data does it register what the phone's own programs call to
+    /// take the chip up. Without it every write to its node is refused.
+    #[serde(default)]
+    pub nvram: Option<Nvram>,
+    /// The chip's Bluetooth half, which the connectivity driver waits for
+    /// before it calibrates the chip: the WLAN driver powers nothing until
+    /// that calibration has run, and the calibration starts only once both
+    /// halves have registered with the connectivity driver.
+    #[serde(default)]
+    pub bluetooth: Option<Bluetooth>,
+    /// The phone's own programs the chip is taken up by, started once its
+    /// modules are in and before its interface is waited for: the one that
+    /// powers it through the connectivity driver, and the one that drives
+    /// the firmware it loads.
+    #[serde(default)]
+    pub helpers: Vec<Service>,
+    /// Modules taken out and put in again once those programs have taken
+    /// the chip up. A driver the first stage loaded before the chip was
+    /// powered found nothing on its bus, failed to probe, and is never
+    /// probed again by itself: loading the module again does probe it once
+    /// more, and the link comes up now that the chip answers.
+    #[serde(default)]
+    pub reload: Vec<String>,
+    /// Modules loaded only once those programs have taken the chip up: the
+    /// driver itself and the character device its firmware comes through,
+    /// which a chip that is not powered yet answers with no device at all.
+    #[serde(default)]
+    pub late_modules: Vec<String>,
+    /// The phone's own programs started after those modules are in, such as
+    /// the one that waits for the character device and drives what is
+    /// behind it.
+    #[serde(default)]
+    pub late_helpers: Vec<Service>,
     /// The network interface the driver makes.
     pub interface: String,
     /// The phone's own wpa_supplicant.
@@ -147,6 +198,36 @@ pub struct Write {
 pub struct FirmwarePartition {
     /// The partition's name, without the slot it is of.
     pub partition: String,
+}
+
+/// The chip's Bluetooth half: the driver that registers it with the
+/// connectivity driver, and the serial port that driver is given.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Bluetooth {
+    /// The driver's module name, without its `.ko`.
+    pub module: String,
+    /// The serial ports tried in turn, the first that takes the line being
+    /// the one kept open: the driver registers only once its port has it.
+    pub ports: Vec<String>,
+    /// The line discipline the driver registers, as the phone's own Bluetooth
+    /// stack hands it to the port.
+    pub line: i32,
+}
+
+/// The calibration data the chip is handed before it is switched on, and the
+/// node the driver reads it through.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Nvram {
+    /// The partition the data lies on, mounted read-only while it is read.
+    pub partition: String,
+    /// Where it lies from the top of that partition.
+    pub path: String,
+    /// The node the driver takes it through, written once with the header
+    /// and the data in a single call: the driver reads them as one command.
+    pub node: String,
+    /// The command the driver's buffer takes, which the data follows: the
+    /// phone's own program sends the same one before the same data.
+    pub header: String,
 }
 
 /// A file a driver asks the firmware loader for, and where it is.
@@ -873,7 +954,7 @@ mod tests {
         assert_eq!(cfg.device.time_zone.as_deref(), Some("Asia/Shanghai"));
         assert_eq!((cfg.display.width, cfg.display.height, cfg.display.density), (1264, 2780, 480));
         assert_eq!(cfg.display.diagonal, Some(6.78));
-        assert_eq!(cfg.modules.sources, ["vendor_boot"], "the kernel's modules are the image's own");
+        assert_eq!(cfg.modules.sources, ["vendor_boot", "vendor_dlkm", "vendor", "system_dlkm"], "the image's own, and the phone's where the WLAN's are");
         assert_eq!(cfg.modules.load, ["mcDrvModule-ffa"], "the secure world's node, from the image");
         assert_eq!(cfg.backup.efs, ["nvdata", "nvcfg", "protect1", "protect2", "persist"]);
         // The recovery comes up with super empty: the partition it mounts is
@@ -885,7 +966,30 @@ mod tests {
             assert!(s.path.starts_with("/vendor/") || s.path.starts_with("/odm/"), "{} is not the phone's own", s.path);
         }
         assert!(cfg.firmware.is_none(), "nothing of the modem partition is reached");
-        assert!(cfg.logd.is_none() && cfg.wlan.is_none() && cfg.update.is_none(), "none of them without super");
+        let keys: Vec<&str> = cfg.keys.fallback.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(keys.len(), 3, "the secure world's daemon, the key service and the credential service");
+        assert!(keys.iter().all(|p| p.starts_with("skyward/keys/bin/")), "the recovery's own copy of them");
+        assert_eq!(
+            cfg.keys.fallback[0].ready_property.as_deref(),
+            Some("ro.vendor.trustonic.ready"),
+            "the key service is started once the secure world's drivers are in"
+        );
+        let wlan = cfg.wlan.as_ref().expect("the WLAN is the phone's own");
+        assert_eq!(wlan.interface, "wlan0");
+        assert_eq!(wlan.supplicant, "/vendor/bin/hw/wpa_supplicant");
+        assert_eq!(wlan.service, "android.hardware.wifi.supplicant.ISupplicant/default");
+        assert_eq!(wlan.modules.first().map(String::as_str), Some("rfkill"), "what the wireless stack needs before its own drivers");
+        assert!(wlan.modules.iter().any(|m| m == "pcie-mediatek-gen3"), "the controller the chip is reached through");
+        let nvram = wlan.nvram.as_ref().expect("the chip's settings are handed to the driver before it is asked to come up");
+        assert_eq!(nvram.partition, "nvdata", "where the phone keeps its calibration");
+        assert_eq!(nvram.path, "/APCFG/APRDEB/WIFI");
+        assert_eq!(nvram.header, "WR-BUF:NVRAM", "the command the driver's buffer takes");
+        let bluetooth = wlan.bluetooth.as_ref().expect("the chip's Bluetooth half starts the calibration the WLAN waits for");
+        assert_eq!(bluetooth.module, "btmtk_uart_unify");
+        assert_eq!(bluetooth.line, 16, "the line the chip's Bluetooth driver calls n_mtk, as the tty core numbers it");
+        assert!(wlan.modules.iter().any(|m| m == "bluetooth"), "the HCI core the chip's Bluetooth driver calls into");
+        assert!(cfg.update.is_none(), "where ColorOS answers what its newest build is, is not known");
+        assert!(cfg.logd.is_none(), "the phone's logd cannot start in a recovery yet");
         assert!(cfg.stock.is_none(), "a vendor_boot is not built from a package");
         // The motor is the kernel's own, in the files the kernel makes for it.
         let haptics = cfg.haptics.as_ref().expect("the motor is the kernel's LEDs class");

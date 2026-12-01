@@ -30,6 +30,14 @@ take = [
 
 # Each of these is taken with every library it names, and theirs, so that a
 # recovery that starts has all of them: a program missing one does not run.
+# The phone's ramdisks carry two builds of libbinder: the platform fragment's
+# speaks the mark a recovery's programs are built with, and the recovery
+# fragment's the mark the installed system's are. The ones we take name it,
+# through libbinder_ndk, and putting ours in its place would leave the
+# platform's own servicemanager reading parcels it cannot parse: it is left
+# to the platform fragment.
+omit = ["system/lib64/libbinder.so"]
+
 closure = [
     "system/bin/init",
     "system/bin/adbd",
@@ -37,6 +45,17 @@ closure = [
     "system/bin/sh",
     # Skyward itself: its libraries are taken with it as any program's.
     "system/bin/recovery",
+    # What a partition is made and checked with. The phone keeps them beside
+    # its own recovery, so they are here even where the installed system's
+    # programs are out of reach: a data partition that will not open is made
+    # afresh, and one that holds what no filesystem claims is checked first.
+    # Fastboot's program, which the recovery serves the port through, and
+    # the one that reads what logd kept, from the terminal or a computer.
+    "system/bin/fastbootd",
+    "system/bin/logcat",
+    "system/bin/make_f2fs",
+    "system/bin/fsck.f2fs",
+    "system/bin/e2fsck",
 ]
 
 # The recovery's adb needs no authorization, as the phone maker's recovery
@@ -50,6 +69,38 @@ udc = "11201000.usb0"
 # The phone's own table of partitions, which Skyward reads to mount what the
 # phone mounts where: from the vendor partition when the phone has a system,
 # and from here when it has none.
+# The first stage's own list of the modules the kernel takes at boot, the
+# list one file short of the platform's: the bridge the WLAN answers on is
+# left out of it, because a bridge probed before the chip is powered finds
+# no link and is never probed again. The recovery loads it after the phone's
+# own program has powered the chip; a platform fragment's list would load it
+# at the first stage, as its own list does.
+# The one stack call the phone's own libcrypto answers only under BoringSSL's
+# name, put where the supplicant's loader finds it.
+[[host]]
+from = "target/libskdup.so"
+to = "system/lib64/libskdup.so"
+
+[[host]]
+from = "devices/RMX5060/modules.load"
+to = "lib/modules/modules.load"
+
 [[host]]
 from = "devices/RMX5060/fstab.mt6989"
 to = "vendor/etc/fstab.mt6989"
+
+# The programs that keep the phone's keys, the secure world's drivers, and the
+# libraries the programs name: a recovery that carries them opens the data
+# partition on a phone whose vendor partition will not mount. They are the
+# phone's own files, kept beside this manifest rather than in the repository.
+[[host]]
+from = "devices/RMX5060/keys/bin"
+to = "skyward/keys/bin"
+
+[[host]]
+from = "devices/RMX5060/keys/lib"
+to = "skyward/keys/lib"
+
+[[host]]
+from = "devices/RMX5060/keys/mcRegistry"
+to = "skyward/keys/mcRegistry"
