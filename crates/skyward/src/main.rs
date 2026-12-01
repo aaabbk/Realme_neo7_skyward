@@ -571,7 +571,20 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     // What either service directory has to know of, it has to know before
     // anything registers with it, so both are told of the configuration's
     // programs and of those that use the phone's keys together.
-    let key_programs = found.as_deref().map(keys::programs).unwrap_or_default();
+    // The keys are the phone's partitions' to say, unless the recovery is
+    // asked for its own copy of them, or the partitions say nothing: then
+    // the programs the configuration names stand in, and the data partition
+    // opens on a phone whose vendor partition will not mount.
+    let bundle = !cfg.keys.fallback.is_empty()
+        && match skyward_sys::prop("skyward.keys").as_deref() {
+            Some("bundle") => true,
+            Some("phone") => false,
+            _ => found.is_err(),
+        };
+    let key_programs: Vec<skyward_config::Service> = match bundle {
+        true => cfg.keys.fallback.clone(),
+        false => found.as_deref().map(keys::programs).unwrap_or_default(),
+    };
     let programs = || services.iter().map(|p| &p.service).chain(&key_programs);
     let hardware: Vec<String> = programs().filter_map(|s| s.ready_hardware_service.clone()).collect();
     if !hardware.is_empty() {
@@ -597,6 +610,17 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     let mut told = registering.clone();
     told.extend(described.into_iter().filter(|name| !registering.contains(name)));
     if !told.is_empty() {
+        // What the directory is asked with, as the log tells a mismatch of
+        // libbinder from a service that is not there: which copy of the
+        // library the recovery carries, and what it says its SDK is.
+        let bytes = |path: &str| std::fs::metadata(path).map(|m| m.len()).unwrap_or_default();
+        skyward_sys::kmsg(&format!(
+            "the directory is asked for {} services, with libbinder of {} bytes, servicemanager of {} bytes, sdk {}",
+            told.len(),
+            bytes("/system/lib64/libbinder.so"),
+            bytes("/system/bin/servicemanager"),
+            skyward_sys::prop("ro.build.version.sdk").unwrap_or_else(|| "unset".into()),
+        ))?;
         secure::publish_descriptions(&told)?;
         skyward_sys::kmsg(&format!("the service directory is told of {} of the phone's own services", told.len()))?;
     }
@@ -604,12 +628,19 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     if let Some(dir) = &libraries {
         skyward_sys::kmsg(&format!("the phone's own libraries are at {}", dir.display()))?;
     }
-    services::start(&services, libraries.as_deref())?;
-    let steps = found.context("make out from the phone's partitions how its keys are used")?;
-    for line in keys::describe(&steps) {
-        skyward_sys::kmsg(&format!("for the phone's keys: {}", line.replace("\n  ", ", ")))?;
+    let mut services = services;
+    if bundle {
+        skyward_sys::kmsg("the keys are the recovery's own copy of them, the phone's partitions saying nothing")?;
+        services.extend(cfg.keys.fallback.iter().cloned().map(Started::from));
     }
-    keys::start(&steps, &module_folders(cfg)?)?;
+    services::start(&services, libraries.as_deref())?;
+    if !bundle {
+        let steps = found.context("make out from the phone's partitions how its keys are used")?;
+        for line in keys::describe(&steps) {
+            skyward_sys::kmsg(&format!("for the phone's keys: {}", line.replace("\n  ", ", ")))?;
+        }
+        keys::start(&steps, &module_folders(cfg)?)?;
+    }
     agree_on_the_notes_key(&registering)
 }
 
@@ -774,6 +805,22 @@ fn recovery() -> Result<()> {
         // What the port is doing, as the kernel has it: a computer that finds
         // nothing is told apart from one the phone never bound its port for.
         skyward_sys::kmsg(&format!("the port a computer reaches: {}", skyward_sys::usb::describe()))?;
+        // Which functions the recovery's own programs can open: a folder the
+        // kernel has not mounted a function at holds no ep0, and the program
+        // that serves it says only that it cannot open it.
+        let functions: Vec<String> = ["adb", "mtp", "fastboot"]
+            .iter()
+            .map(|name| {
+                let at = Path::new("/dev/usb-ffs").join(name);
+                let there = match skyward_block::mount::is_mount_point(&at) {
+                    Ok(true) => "mounted",
+                    Ok(false) => "not mounted",
+                    Err(_) => "not read",
+                };
+                format!("{name} {there}")
+            })
+            .collect();
+        skyward_sys::kmsg(&format!("the port's functions: {}", functions.join(", ")))?;
         let misc = bcb::misc();
         let message = bcb::read(&misc)?;
         let request = message.request();
