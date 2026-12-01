@@ -56,6 +56,11 @@ closure = [
     "system/bin/make_f2fs",
     "system/bin/fsck.f2fs",
     "system/bin/e2fsck",
+    # The boot control service the phone's own recovery runs from its ramdisk:
+    # fastbootd waits for it before it opens the port, and nothing else on the
+    # phone answers in a recovery. Taken with the library it names beside it.
+    "system/bin/hw/android.hardware.boot-service.mtk_recovery",
+    "system/lib64/libmtk_bsg.so",
 ]
 
 # The recovery's adb needs no authorization, as the phone maker's recovery

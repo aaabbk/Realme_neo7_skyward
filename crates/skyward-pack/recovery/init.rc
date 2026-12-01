@@ -112,7 +112,44 @@ service servicemanager /system/bin/servicemanager
 service fastbootd /system/bin/fastbootd
     disabled
     group system
+    # What it says of the descriptors it could not write, where a recovery has
+    # no logd to take it: a program that ends as it starts says why only in
+    # what it wrote.
+    stdio_to_kmsg
     seclabel u:r:recovery:s0
+
+# The boot control service, which fastbootd waits for before it opens the
+# port: the phone's own recovery runs this build of it from the ramdisk, as
+# the installed system's program is on a partition a recovery cannot mount
+# while fastbootd is to write super.
+service vendor.boot-default /system/bin/hw/android.hardware.boot-service.mtk_recovery
+    disabled
+    user root
+    group root
+    # What it says when it cannot read the slot table, where a recovery has no
+    # logd to take it: fastbootd waits for it before it opens the port.
+    stdio_to_kmsg
+    seclabel u:r:recovery:s0
+
+# The health service, which fastbootd also waits for before it opens the port,
+# and which the phone's own recovery likewise runs from its ramdisk: it reads
+# the battery the recovery draws from, and answers the interface fastbootd
+# asks of it.
+service vendor.health-default /system/bin/hw/android.hardware.health-service.example_recovery
+    disabled
+    user system
+    group system
+    # What it says when it cannot read the battery, where a recovery has no
+    # logd to take it: fastbootd waits for it before it opens the port.
+    stdio_to_kmsg
+    seclabel u:r:recovery:s0
+
+# Both register with the directory, so neither is started before it is up:
+# init says when the directory is running, in a recovery of ours as on the
+# phone, and the two follow it and start again with it.
+on property:init.svc.servicemanager=running
+    start vendor.boot-default
+    start vendor.health-default
 
 service ueventd /system/bin/ueventd
     critical
