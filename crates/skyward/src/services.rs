@@ -75,7 +75,12 @@ pub fn start(programs: &[Started], libraries: Option<&Path>) -> Result<()> {
         // A property the program an earlier run of the recovery service
         // started has set says nothing of the one started now, which the
         // programs after it wait for.
+        // A property whose name starts with `ro.` is the kernel's own kind:
+        // it is set once and never cleared, so a value left by the phone's
+        // own start is waited on as it is, and only the ones that can be
+        // cleared are.
         if let Some(property) = s.ready_property.as_ref().filter(|_| running(&s.path).is_none())
+            && !property.starts_with("ro.")
             && skyward_sys::prop(property).is_some_and(|value| !value.is_empty())
         {
             skyward_sys::set_prop(property, "")?;
@@ -436,6 +441,30 @@ fn run(s: &Service, who: &Credentials, given: &Given) -> Result<String> {
     // The program has its sockets now, and as init does, the recovery
     // keeps none of them open itself.
     drop(handed);
+    // What it says goes to the log as it says it: a program that ends as it
+    // starts says why only in what it wrote, and a recovery keeps no console
+    // for it to write to.
+    let name = s.path.clone();
+    let heard = [child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn std::io::Read + Send>)];
+    for pipe in heard.into_iter().flatten() {
+        let name = name.clone();
+        thread::spawn(move || {
+            let mut said = String::new();
+            let mut reader = std::io::BufReader::new(pipe);
+            loop {
+                said.clear();
+                match std::io::BufRead::read_line(&mut reader, &mut said) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = said.trim_end();
+                        if !line.is_empty() {
+                            let _ = skyward_sys::kmsg(&format!("{name}: {line}"));
+                        }
+                    }
+                }
+            }
+        });
+    }
     let status = child.wait().context("wait for it")?;
     Ok(format!("pid {} ended: {status}", child.id()))
 }
@@ -448,7 +477,7 @@ fn run(s: &Service, who: &Credentials, given: &Given) -> Result<String> {
 /// searched after those it is given here.
 fn command(s: &Service, who: &Credentials, given: &Given, handed: &[(String, OwnedFd)]) -> Command {
     let mut cmd = Command::new(&s.path);
-    cmd.args(&s.args).current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.args(&s.args).current_dir("/").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut libraries = s.libraries.clone();
     for (name, value) in &given.environment {
         match name == LIBRARY_PATH {

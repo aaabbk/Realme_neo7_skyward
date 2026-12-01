@@ -575,12 +575,12 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     // asked for its own copy of them, or the partitions say nothing: then
     // the programs the configuration names stand in, and the data partition
     // opens on a phone whose vendor partition will not mount.
-    let bundle = !cfg.keys.fallback.is_empty()
-        && match skyward_sys::prop("skyward.keys").as_deref() {
-            Some("bundle") => true,
-            Some("phone") => false,
-            _ => found.is_err(),
-        };
+    // The recovery runs its own copy of the programs that keep the keys, and
+    // not the phone's: the phone's are on partitions a recovery cannot count
+    // on, as a phone is after its system is wiped, and opening the data
+    // partition must not wait on them. The property is there for trying the
+    // phone's own instead, as its own rules start them.
+    let bundle = keys_are_our_own(cfg);
     let key_programs: Vec<skyward_config::Service> = match bundle {
         true => cfg.keys.fallback.clone(),
         false => found.as_deref().map(keys::programs).unwrap_or_default(),
@@ -624,7 +624,15 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         secure::publish_descriptions(&told)?;
         skyward_sys::kmsg(&format!("the service directory is told of {} of the phone's own services", told.len()))?;
     }
-    let libraries = secure::libraries()?;
+    // The recovery's own programs are built against the libraries the
+    // recovery carries in its own system folder. The phone's VNDK is read
+    // from an apex on the installed system's partitions, and a recovery that
+    // mounts it holds those partitions open for nothing: it is taken only
+    // where the programs are the phone's own.
+    let libraries = match bundle {
+        true => None,
+        false => secure::libraries()?,
+    };
     if let Some(dir) = &libraries {
         skyward_sys::kmsg(&format!("the phone's own libraries are at {}", dir.display()))?;
     }
@@ -642,6 +650,19 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         keys::start(&steps, &module_folders(cfg)?)?;
     }
     agree_on_the_notes_key(&registering)
+}
+
+/// Whether the programs that keep the keys are the recovery's own copy, in its
+/// ramdisk, rather than the phone's on the partitions it mounts: they are,
+/// where the configuration carries them, unless `skyward.keys` asks for the
+/// phone's own.
+#[cfg(target_os = "android")]
+fn keys_are_our_own(cfg: &DeviceConfig) -> bool {
+    match skyward_sys::prop("skyward.keys").as_deref() {
+        Some("bundle") => true,
+        Some("phone") => false,
+        _ => !cfg.keys.fallback.is_empty(),
+    }
 }
 
 /// How long a file handed over may take to be there once the modules are
@@ -912,9 +933,20 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_co
             for m in &mounts.partitions {
                 skyward_sys::kmsg(&format!("mounted {} on {} ({})", m.partition, m.mount_point.display(), m.filesystem))?;
             }
-            let found = secure::libraries().and_then(|libraries| keys::found(slot, libraries.as_deref()));
+            // A recovery that carries its own copy of the programs that keep
+            // the keys does not read the phone's partitions for them: the
+            // bundle the phone's libraries live in is on those partitions, and
+            // mounting it would hold them open for nothing.
+            let ours = keys_are_our_own(cfg);
+            let found = match ours {
+                true => Err(anyhow::anyhow!("the recovery carries its own copy of the keys' programs")),
+                false => secure::libraries().and_then(|libraries| keys::found(slot, libraries.as_deref())),
+            };
             let steps = found.as_ref().ok().and_then(|found| found.steps.as_deref().ok());
-            let programs = steps.map(keys::programs).unwrap_or_default();
+            let programs = match ours {
+                true => cfg.keys.fallback.clone(),
+                false => steps.map(keys::programs).unwrap_or_default(),
+            };
             // Without them the screen still shows and the keys still work,
             // so this reason goes to the kernel log as well.
             if let Err(e) = bring_up(cfg, slot, found) {
