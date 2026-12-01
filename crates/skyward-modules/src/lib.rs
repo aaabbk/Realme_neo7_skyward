@@ -10,13 +10,23 @@ pub mod modprobe;
 /// partitions where they are mounted, and the kernel's own modules in
 /// system_dlkm, which it also keeps in one folder.
 pub fn source_dir(source: &str) -> Result<PathBuf> {
-    Ok(PathBuf::from(match source {
-        "vendor_boot" => "/lib/modules",
-        "vendor_dlkm" => "/vendor_dlkm/lib/modules",
-        "vendor" => "/vendor/lib/modules",
-        "system_dlkm" => "/system_dlkm/flatten/lib/modules",
+    let dir = match source {
+        "vendor_boot" => PathBuf::from("/lib/modules"),
+        "vendor_dlkm" => PathBuf::from("/vendor_dlkm/lib/modules"),
+        "vendor" => PathBuf::from("/vendor/lib/modules"),
+        // The kernel's own modules lie either as the phone's image lays them
+        // out, in flatten/, or straight in the partition's lib/modules: a
+        // phone that has the first has no second.
+        "system_dlkm" => {
+            let flattened = PathBuf::from("/system_dlkm/flatten/lib/modules");
+            match flattened.is_dir() {
+                true => flattened,
+                false => PathBuf::from("/system_dlkm/lib/modules"),
+            }
+        }
         _ => bail!("unknown module source {source:?}"),
-    }))
+    };
+    Ok(dir)
 }
 
 /// Load `names` (module names without `.ko`) with their dependencies. Each

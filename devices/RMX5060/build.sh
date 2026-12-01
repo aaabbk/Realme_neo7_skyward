@@ -43,6 +43,32 @@ RUSTFLAGS="-C target-feature=+crt-static" \
 echo "building the packer"
 cargo build --release -p skyward-pack
 
+# The tree the kernel is started from. The stock one is used unless FDT
+# names another: a tree whose nodes the bootloader also makes, at every
+# start, must not be given to it already made, and which nodes those are is
+# what a recovery's own tree, exported with its logs as `fdt`, is read for.
+fdt=${FDT:-devices/RMX5060/dtb/fdt}
+dtb_args=
+if [ -n "$fdt" ]; then
+    [ -f "$fdt" ] || { echo "no $fdt" >&2; exit 1; }
+    if command -v fdtget >/dev/null; then
+        # The bridge's pins are not checked here: they come with the
+        # overlay the bootloader applies itself, which this tree leaves to
+        # it. The chip's memory is ours, so it must be here.
+        for wanted in "/soc/wifi@18000000 memory-region"; do
+            fdtget "$fdt" $wanted >/dev/null || {
+                echo "the device tree has no $wanted: it is not the phone's own" >&2
+                exit 1
+            }
+        done
+    fi
+    dtb_args="--dtb $fdt"
+fi
+
+echo "building the stack call the phone's libcrypto does not export"
+$bin/aarch64-linux-android$api-clang -shared -fPIC -O2 -o target/libskdup.so \
+    devices/RMX5060/supplicant-skdup.c
+
 echo "writing the recovery into a vendor_boot of its own"
 target/release/skyward-pack vendor-boot \
     --stock "$stock" \
@@ -55,6 +81,8 @@ target/release/skyward-pack vendor-boot \
     --font devices/RMX5060/MiSansVF-subset.ttf \
     --mono resources/fonts/KirkMono-Regular.ttf \
     --mono-license resources/fonts/KirkMono-OFL.txt \
+    --cmdline-append "log_buf_len=20M" \
+    $dtb_args \
     --out target/vendor_boot_skyward.img
 
 echo

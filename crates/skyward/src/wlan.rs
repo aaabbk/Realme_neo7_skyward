@@ -4,7 +4,7 @@
 //! stand each time that changes.
 
 use anyhow::{bail, ensure, Context, Result};
-use skyward_config::{Firmware, Wlan as Config};
+use skyward_config::{Firmware, Service as Helper, Wlan as Config};
 use skyward_net::dhcp::{self, Kept, Lease};
 use skyward_net::http::Servers;
 use skyward_net::iface;
@@ -30,6 +30,10 @@ const FIRMWARE: &str = "/etc/firmware";
 /// Where a partition a firmware file is read from is mounted meanwhile.
 const PARTITIONS: &str = "/skyward/wlan";
 
+/// Where the partition the chip's calibration data lies on is mounted while
+/// it is read.
+const SETTINGS: &str = "/skyward/wlan-settings";
+
 /// The supplicant's settings, and the folder of its control socket, in the
 /// recovery service's own folder.
 const HOME: &str = "/skyward/run/supplicant";
@@ -41,6 +45,16 @@ const WIFI: u32 = 1010;
 /// How long the driver may take to make its interface, the chip's firmware
 /// loading meanwhile.
 const INTERFACE_WAIT: Duration = Duration::from_secs(20);
+
+/// How many times the chip is asked to come up: the first ask is made before
+/// the chip has been calibrated, and one the driver refuses is asked again
+/// once the calibration has had the time the phone's own system gives it.
+const WRITE_TRIES: u32 = 3;
+
+/// How long a program is given to answer the firmware loader, in seconds. The
+/// phone's own programs answer in milliseconds; the loader's own minute is
+/// what a request no program answers is stuck on.
+const LOADER_SECONDS: &str = "1";
 
 /// How long the supplicant may take to open its control socket.
 const SOCKET_WAIT: Duration = Duration::from_secs(10);
@@ -292,6 +306,7 @@ impl Station {
             }
             Err(e) => {
                 let _ = skyward_sys::kmsg(&format!("the WLAN did not come up: {e:#}"));
+                what_the_kernel_said();
                 self.state.power = Power::Failed(format!("{e:#}"));
             }
         }
@@ -622,17 +637,160 @@ impl Station {
 
 /// Load the driver where its interface is not there yet, and bring the
 /// interface up.
+/// What the kernel said of the WLAN, told where a later log keeps it: the
+/// kernel's ring buffer holds more of a driver's say than the log a recovery
+/// is taken by hand long after it does.
+fn what_the_kernel_said() {
+    let Ok(ran) = std::process::Command::new("/system/bin/toybox").arg("dmesg").output() else { return };
+    let said = String::from_utf8_lossy(&ran.stdout);
+    let about = |line: &str| {
+        let line = line.to_ascii_lowercase();
+        ["wlan", "pcie", "conninfra", "connsys", "mtk_axi", "wmt", "wifi"].iter().any(|word| line.contains(word))
+    };
+    // The last of it, not the first: what a driver says as it is brought up
+    // is at the end of the buffer, and the start is the kernel's own boot.
+    let lines: Vec<&str> = said.lines().filter(|line| about(line)).collect();
+    for line in lines.iter().skip(lines.len().saturating_sub(60)) {
+        let _ = skyward_sys::kmsg(&format!("the WLAN's driver: {}", line.trim_start_matches(['[', ' '])));
+    }
+}
+
+/// What the memory the chip is given looks like in the tree the port is
+/// started from: the node the driver is pointed at, and what that node is.
+/// A pool that is a little unlike this computer's drivers expect, or a
+/// whole region asked for at once, is what a driver that fails to take the
+/// chip up says of it in a line of its own.
+fn say_where_the_chip_keeps_its_memory() {
+    let tree = Path::new("/proc/device-tree");
+    let read = |path: &Path| std::fs::read(path).ok();
+    let say = |what: String| {
+        let _ = skyward_sys::kmsg(&format!("the WLAN's memory: {what}"));
+    };
+    let phandles = |node: &Path| {
+        let mut out = std::collections::BTreeMap::new();
+        if let Ok(entries) = std::fs::read_dir(node) {
+            for entry in entries.flatten() {
+                let Some(at) = read(&entry.path().join("phandle")) else { continue };
+                let Some(word) = at.get(..4) else { continue };
+                out.insert(u32::from_be_bytes([word[0], word[1], word[2], word[3]]), entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        out
+    };
+    let wifi = tree.join("soc/wifi@18000000");
+    let Some(cell) = read(&wifi.join("memory-region")) else {
+        say("the tree gives it none".into());
+        return;
+    };
+    let Some(word) = cell.get(..4) else { return };
+    let wanted = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+    let pools = phandles(&tree.join("reserved-memory"));
+    let Some(name) = pools.get(&wanted) else {
+        say(format!("{wanted} is no node of the tree"));
+        return;
+    };
+    let node = tree.join("reserved-memory").join(name);
+    let mut said = vec![format!("{name}")];
+    for (file, label) in [("compatible", "compatible"), ("reg", "reg"), ("size", "size"), ("alignment", "alignment")] {
+        if let Some(bytes) = read(&node.join(file)) {
+            let cells: Vec<String> = bytes.chunks(4).map(|c| format!("{:#x}", c.iter().fold(0u64, |acc, b| acc << 8 | u64::from(*b)))).collect();
+            said.push(format!("{label} {}", cells.join(" ")));
+        }
+    }
+    for flag in ["no-map", "reusable"] {
+        if node.join(flag).exists() {
+            said.push(flag.to_string());
+        }
+    }
+    say(said.join(", "));
+}
+
 fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
     let net = Path::new("/sys/class/net").join(&cfg.interface);
     if !net.exists() {
+        say_where_the_chip_keeps_its_memory();
+        // The loader's own clock is a minute, and a file the phone does not
+        // have is waited on for the whole of it when the program given the ask
+        // does not answer: a second is what a program that has the file needs,
+        // and a second is what a file the phone does not have costs.
+        tell_the_loader_how_long_to_wait()?;
+        // The files the driver asks for and the phone does not have are handed
+        // by the loader to a program the recovery's own does not answer, and
+        // each is waited on for a second: six names, five rounds, thirty
+        // seconds before the chip is up. A file with nothing in it answers at
+        // once and says the same thing the phone says, which is that it has
+        // none of them.
+        answer_the_loader_at_once()?;
         for file in &cfg.firmware {
             place(file)?;
         }
         for path in skyward_modules::load(modules, &cfg.modules)? {
             skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
         }
+        // The phone's own programs take the chip up before anything is asked
+        // of it: the one that powers the connectivity subsystem it hangs on
+        // is what makes its link come up.
+        for helper in &cfg.helpers {
+            take_up(helper)?;
+        }
+        // A driver the first stage took before the chip was powered has
+        // probed a bus with nothing on it and will not be probed again: the
+        // module is taken out and put in again below, which probes it once
+        // more now that the chip answers.
+        for name in &cfg.reload {
+            if !Path::new("/sys/module").join(name).exists() {
+                continue;
+            }
+            let ended = Process::new("/system/bin/toybox").args(["rmmod", name]).output().with_context(|| format!("take {name} out"))?;
+            skyward_sys::kmsg(&format!("took {name} out, ending with {}", ended.status))?;
+        }
+        // The chip is up: what a kernel would not take before it is loaded
+        // now, the phone's own system loading it on the property its power
+        // program sets and no earlier.
+        for path in skyward_modules::load(modules, &cfg.late_modules)? {
+            skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
+        }
+        for helper in &cfg.late_helpers {
+            take_up(helper)?;
+        }
+        // The chip's own settings, before anything is asked of it: the
+        // driver takes none of the phone's programs' calls until it has them,
+        // and refuses every write to its node with no callback behind it.
+        give_the_chip_its_settings(cfg)?;
+        // The chip's Bluetooth half, kept open while the interface is waited
+        // for: only once it has registered does the connectivity driver
+        // calibrate the chip, and only once that is done will the WLAN driver
+        // power it.
+        let _bluetooth = wake_the_bluetooth(cfg, modules)?;
+        // What the phone's own system writes to take the chip up, in its own
+        // hand: the connectivity driver is told to power the chip, and the
+        // driver that answers that ask powers it and probes its port on the
+        // bus the host bridge drives, of its own accord. The write is only
+        // taken once the chip has been calibrated, and a recovery has just
+        // given the chip's Bluetooth half its port: the same write is tried
+        // again until it is, as the phone's own system can wait for a chip
+        // that is already calibrated by the time it asks.
         for w in &cfg.writes {
-            fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
+            for attempt in 1..=WRITE_TRIES {
+                match write_switch(&w.path, &w.value) {
+                    Ok(()) => {
+                        skyward_sys::kmsg(&format!("wrote {} to {} (try {attempt})", w.value, w.path))?;
+                        break;
+                    }
+                    // A node the chip's driver did not make is not a reason to
+                    // give the whole interface up: the phone may come up
+                    // without it, and the wait below says so.
+                    Err(e) => skyward_sys::kmsg(&format!("could not write {} to {} (try {attempt}): {e}", w.value, w.path))?,
+                }
+                if attempt < WRITE_TRIES {
+                    thread::sleep(Duration::from_secs(2));
+                }
+            }
+        }
+        // Only a chip that was told to come up has a bus to be looked at;
+        // another phone's driver may answer on no bus at all.
+        if !cfg.writes.is_empty() {
+            say_what_the_bus_holds();
         }
         let until = Instant::now() + INTERFACE_WAIT;
         while !net.exists() {
@@ -641,6 +799,248 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
         }
     }
     iface::set_up(&cfg.interface, true)
+}
+
+/// Hand the chip's Bluetooth half its serial port, so its driver registers
+/// with the connectivity driver: that registration is what makes the
+/// connectivity driver calibrate the chip, and the WLAN driver powers nothing
+/// until the calibration has run. The port is kept open for as long as the
+/// interface is waited for, as the phone's own Bluetooth stack keeps it.
+fn wake_the_bluetooth(cfg: &Config, modules: &[PathBuf]) -> Result<Vec<fs::File>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(bluetooth) = &cfg.bluetooth else { return Ok(Vec::new()) };
+    for path in skyward_modules::load(modules, std::slice::from_ref(&bluetooth.module))
+        .with_context(|| format!("load {} for the chip's Bluetooth", bluetooth.module))?
+    {
+        skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
+    }
+    // The number the core lists first, the number written down for the phone
+    // after it: a kernel that numbers the driver's line otherwise is still
+    // handed the port, and one that numbers it as the config says is handed it
+    // on the first attempt.
+    let lines = the_lines_the_chip_took(bluetooth.line);
+    let mut held = Vec::new();
+    'ports: for port in &bluetooth.ports {
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+            .open(port);
+        let file = match opened {
+            Ok(file) => file,
+            Err(e) => {
+                skyward_sys::kmsg(&format!("could not open {port} for the chip's Bluetooth: {e}"))?;
+                continue;
+            }
+        };
+        for line in &lines {
+            // TIOCSETD, with the line discipline the driver registered.
+            let handed = unsafe { libc::ioctl(file.as_raw_fd(), 0x5423, line) };
+            if handed != 0 {
+                let e = std::io::Error::last_os_error();
+                skyward_sys::kmsg(&format!("could not hand {port} line {line}: {e}"))?;
+                continue;
+            }
+            // TIOCGETD, what the port is on now: the core is the one that says
+            // which number a line was given, not the number asked for.
+            let mut in_force: libc::c_int = -1;
+            unsafe { libc::ioctl(file.as_raw_fd(), 0x5424, &mut in_force) };
+            skyward_sys::kmsg(&format!(
+                "handed {port} the line {line} the chip's Bluetooth takes, and the port reads {in_force}"
+            ))?;
+            held.push(file);
+            thread::sleep(Duration::from_millis(600));
+            break 'ports;
+        }
+    }
+    Ok(held)
+}
+
+/// The numbers the tty core gave the line discipline the chip's Bluetooth
+/// driver registered: the driver calls it `n_mtk`, and what the core lists it
+/// under is read from the core itself, with the number written down for this
+/// phone tried after it.
+fn the_lines_the_chip_took(written_down: i32) -> Vec<i32> {
+    let mut lines = Vec::new();
+    match fs::read_to_string("/proc/tty/ldiscs") {
+        Ok(listed) => {
+            let said: Vec<&str> = listed.split_whitespace().collect();
+            let _ = skyward_sys::kmsg(&format!("the line disciplines: {}", said.join(" ")));
+            for line in listed.lines() {
+                let mut words = line.split_whitespace();
+                if words.next() != Some("n_mtk") {
+                    continue;
+                }
+                if let Some(number) = words.next().and_then(|n| n.parse().ok()) {
+                    lines.push(number);
+                }
+            }
+        }
+        Err(e) => {
+            let _ = skyward_sys::kmsg(&format!("could not read /proc/tty/ldiscs: {e}"));
+        }
+    }
+    if !lines.contains(&written_down) {
+        lines.push(written_down);
+    }
+    lines
+}
+
+/// Give the firmware loader's wait a clock a recovery can afford: the phone's
+/// own programs answer a file they have in milliseconds, while a file the
+/// phone does not have would otherwise be waited on for the loader's whole
+/// minute, which leaves the driver inside the request and the chip unpowered.
+fn tell_the_loader_how_long_to_wait() -> Result<()> {
+    const TIMEOUT: &str = "/sys/class/firmware/timeout";
+    let was = fs::read_to_string(TIMEOUT).unwrap_or_default().trim().to_string();
+    match fs::write(TIMEOUT, LOADER_SECONDS) {
+        Ok(()) => skyward_sys::kmsg(&format!("a program now has {LOADER_SECONDS} s to answer the loader, not {was} s"))?,
+        Err(e) => skyward_sys::kmsg(&format!("a program still has {was} s to answer the loader: {e}"))?,
+    }
+    Ok(())
+}
+
+/// The files the chip's driver asks the loader for that the phone does not
+/// carry, and does without: a combined image of the firmware, which the driver
+/// looks for before the separate files it builds from, and the settings of the
+/// test and channel tables, which no phone that never ran the maker's tests
+/// has. Each is waited on for a second when no program answers, and thirty of
+/// those come before the chip is up.
+const NOT_HERE: [&str; 6] = [
+    "wifi_sigma.cfg",
+    "txpowerctrl.cfg",
+    "wifi_active_channel.cfg",
+    "wifi_passive_channel.cfg",
+    "mt6639_wifi.bin",
+    "mt6639_wifi_dx3.bin",
+];
+
+/// Put a file of nothing where the loader looks first, for each name the phone
+/// does not have: the loader's folder for the recovery is the first the
+/// phone's own program searches, so the answer comes without a wait and says
+/// what the phone says, which is that it has none of them.
+fn answer_the_loader_at_once() -> Result<()> {
+    fs::create_dir_all(FIRMWARE).with_context(|| format!("make {FIRMWARE}"))?;
+    let mut answered = Vec::new();
+    for name in NOT_HERE {
+        let at = Path::new(FIRMWARE).join(name);
+        if at.exists() {
+            continue;
+        }
+        match fs::write(&at, []) {
+            Ok(()) => answered.push(name),
+            Err(e) => skyward_sys::kmsg(&format!("could not answer the loader for {name}: {e}"))?,
+        }
+    }
+    if answered.is_empty() {
+        skyward_sys::kmsg("the loader is answered at once for nothing new")?;
+    } else {
+        skyward_sys::kmsg(&format!("the loader is answered at once for {}", answered.join(", ")))?;
+    }
+    Ok(())
+}
+
+/// Hand the driver the chip's calibration data before the chip is asked to
+/// come up: the phone's own program does it, and a driver that never got it
+/// registers none of what takes the chip up, so every write to its node is
+/// refused with an I/O error and the chip is never powered.
+///
+/// The data is not always a whole number of 256-byte blocks; the phone's own
+/// program drops the last two bytes of a file that is not, and so does this,
+/// byte for byte as the phone does it. The command and the data go out in one
+/// call: the driver reads them as one command.
+fn give_the_chip_its_settings(cfg: &Config) -> Result<()> {
+    use std::io::Write;
+    let Some(settings) = &cfg.nvram else { return Ok(()) };
+    let at = Path::new(SETTINGS);
+    fs::create_dir_all(at).with_context(|| format!("make {}", at.display()))?;
+    let mounted = skyward_block::mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(&settings.partition), at);
+    if let Err(e) = mounted {
+        let _ = skyward_block::mount::umount(at);
+        return Err(e).with_context(|| format!("mount {} for the chip's settings", settings.partition));
+    }
+    let read = fs::read(at.join(settings.path.trim_start_matches('/')))
+        .with_context(|| format!("read {} on {}", settings.path, settings.partition));
+    skyward_block::mount::umount(at).with_context(|| format!("unmount {}", at.display()))?;
+    let data = read?;
+    let mut size = data.len();
+    if size & 0xff != 0 {
+        size = size.saturating_sub(2);
+    }
+    ensure!(size > 0 && size & 0xff == 0, "{} on {} is no whole block of settings ({} bytes)", settings.path, settings.partition, data.len());
+    let mut buf = Vec::with_capacity(settings.header.len() + size);
+    buf.extend_from_slice(settings.header.as_bytes());
+    buf.extend_from_slice(&data[..size]);
+    let mut node = fs::OpenOptions::new().write(true).open(&settings.node)
+        .with_context(|| format!("open {}", settings.node))?;
+    let wrote = node.write(&buf).with_context(|| format!("write the chip's settings to {}", settings.node))?;
+    ensure!(wrote == buf.len(), "wrote {wrote} of {} bytes to {}", buf.len(), settings.node);
+    skyward_sys::kmsg(&format!(
+        "the chip's own settings: {} on {}, {} bytes, sent with {}",
+        settings.path, settings.partition, size, settings.header
+    ))
+}
+
+/// Write a value to a node the kernel made, and make no node where the
+/// kernel made none: a plain file of the driver's name left in /dev would
+/// be read as the driver having come up, and would keep its node from being
+/// made later.
+fn write_switch(path: &str, value: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut node = fs::OpenOptions::new().write(true).open(path)?;
+    node.write_all(value.as_bytes())
+}
+
+/// What the bus holds once the chip has been told to come up: every port the
+/// kernel lists below the host bridges, with what each says it is. A chip
+/// that answers is a port here; a bus that is empty is a link that never
+/// trained, and the kernel's own lines before this one say where it stopped.
+fn say_what_the_bus_holds() {
+    let ports = match fs::read_dir("/sys/bus/pci/devices") {
+        Ok(ports) => ports,
+        Err(e) => {
+            let _ = skyward_sys::kmsg(&format!("no bus is listed to hold anything: {e}"));
+            return;
+        }
+    };
+    let field = |port: &fs::DirEntry, name: &str| {
+        fs::read_to_string(port.path().join(name)).unwrap_or_default().trim().to_string()
+    };
+    let mut held: Vec<String> = Vec::new();
+    for port in ports.flatten() {
+        held.push(format!(
+            "{} (vendor {}, device {})",
+            port.file_name().to_string_lossy(),
+            field(&port, "vendor"),
+            field(&port, "device")
+        ));
+    }
+    let _ = skyward_sys::kmsg(&match held.is_empty() {
+        true => "the bus holds nothing: no port answered".to_string(),
+        false => format!("the bus holds {}", held.join(", ")),
+    });
+}
+
+/// Start one of the phone's own programs the chip is taken up by: the one
+/// that powers it is run to its end, as the phone's init runs it, and one
+/// that drives it goes on running.
+fn take_up(helper: &Helper) -> Result<()> {
+    let mut command = Process::new(&helper.path);
+    command.args(&helper.args).current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut path: Vec<String> = helper.libraries.clone();
+    path.push("/vendor/lib64".into());
+    path.push("/system/lib64".into());
+    command.env("LD_LIBRARY_PATH", &path.join(":"));
+    let mut child = command.spawn().with_context(|| format!("start {}", helper.path))?;
+    if helper.oneshot {
+        let ended = child.wait().with_context(|| format!("wait for {}", helper.path))?;
+        skyward_sys::kmsg(&format!("{} ran, and ended with {ended}", helper.path))?;
+        ensure!(ended.success(), "{} ended with {ended}", helper.path);
+    } else {
+        skyward_sys::kmsg(&format!("{} runs as {}", helper.path, child.id()))?;
+    }
+    Ok(())
 }
 
 /// Put a file the driver asks for where the firmware loader looks. One the
@@ -673,6 +1073,105 @@ fn place(file: &Firmware) -> Result<()> {
 }
 
 /// Start the supplicant on the interface, and wait for its control socket.
+/// Put the supplicant's own last words in the log: a program that ends as it
+/// starts says why only in what it wrote, and a recovery keeps no console for
+/// it to write to.
+fn say_the_supplicants_last_words(thoughts: &Path) -> Result<()> {
+    let words = fs::read_to_string(thoughts).unwrap_or_default();
+    let lines: Vec<&str> = words.lines().collect();
+    for line in lines.iter().rev().take(8).rev() {
+        skyward_sys::kmsg(&format!("wpa_supplicant said: {}", line.trim()))?;
+    }
+    Ok(())
+}
+
+/// The folders the supplicant finds its libraries in, as the recovery has the
+/// phone's partitions: the system partition is not at /system inside a recovery
+/// but where the recovery mounts it, and a library a program needs is not
+/// always in the folder the program's own linker would look in. The one the
+/// supplicant cannot start without is looked for on the partitions the
+/// recovery mounts, and where it was found is put first in the path and said
+/// in the log, so a missing library is a line and not a program that ends for
+/// no stated reason.
+fn the_supplicants_libraries(cfg: &Config, extra: Option<&Path>) -> String {
+    const PARTITIONS: &[&str] = &[
+        "/vendor",
+        "/odm",
+        "/mnt/system",
+        "/system_ext",
+        "/product",
+        "/my_product",
+        "/my_stock",
+        "/my_heytap",
+        "/my_bigball",
+        "/my_preload",
+        "/my_carrier",
+        "/my_region",
+        "/my_company",
+        "/my_engineering",
+    ];
+    let mut dirs: Vec<String> = Vec::new();
+    let mut add = |dir: String, dirs: &mut Vec<String>| {
+        if Path::new(&dir).is_dir() && !dirs.iter().any(|had| had == &dir) {
+            dirs.push(dir);
+        }
+    };
+    // The recovery's own system libraries come first: the supplicant on the
+    // phone's vendor partition was built against that generation of them, and
+    // the installed system's build of the same libraries has moved on and
+    // answers calls of neither kind. What the recovery's own system does not
+    // carry, the phone's system partition does, and the one it is looked for
+    // by name is the netlink library the supplicant cannot start without.
+    add("/system/lib64".to_string(), &mut dirs);
+    add("/vendor/lib64".to_string(), &mut dirs);
+    for at in where_a_library_is("libnl.so", PARTITIONS) {
+        if let Some(parent) = at.parent() {
+            add(parent.to_string_lossy().into_owned(), &mut dirs);
+        }
+    }
+    // The phone's odm libraries come after the system ones it was built
+    // against: its libcrypto answers the stack call the supplicant needs, but
+    // not the ones the system's libssl asks for, and the system's pair is the
+    // one that fits together.
+    add("/odm/lib64".to_string(), &mut dirs);
+    for dir in cfg.libraries.iter().cloned() {
+        add(dir, &mut dirs);
+    }
+    add("/system_ext/lib64".to_string(), &mut dirs);
+    if let Some(dir) = extra {
+        add(dir.to_string_lossy().into_owned(), &mut dirs);
+    }
+    dirs.join(":")
+}
+
+/// Where a library lies under the folders given, four deep and no deeper: a
+/// file that a program needs and its own linker would have found through a
+/// configuration the recovery has none of.
+fn where_a_library_is(name: &str, roots: &[&str]) -> Vec<PathBuf> {
+    const DEEP: u8 = 4;
+    const ENOUGH: usize = 4;
+    let mut found = Vec::new();
+    let mut stack: Vec<(PathBuf, u8)> = roots.iter().map(|root| (PathBuf::from(root), 0)).collect();
+    while let Some((dir, deep)) = stack.pop() {
+        if found.len() >= ENOUGH {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let at = entry.path();
+            if kind.is_dir() {
+                if deep < DEEP {
+                    stack.push((at, deep + 1));
+                }
+            } else if at.file_name().is_some_and(|it| it == name) {
+                found.push(at);
+            }
+        }
+    }
+    found
+}
+
 fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     let home = Path::new(HOME);
     let sockets = home.join("sockets");
@@ -689,27 +1188,42 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     if socket.exists() {
         fs::remove_file(&socket).with_context(|| format!("take away {}", socket.display()))?;
     }
-    let mut path: Vec<String> = cfg.libraries.clone();
-    if let Some(dir) = libraries {
-        path.push(dir.to_string_lossy().into_owned());
-    }
+    let path = the_supplicants_libraries(cfg, libraries);
+    // What the supplicant says of itself is the only account of why it ends
+    // as it starts: the recovery keeps it beside its own settings, and its
+    // last words are put in the log when it does.
+    let thoughts = home.join("wpa_supplicant.log");
+    let heard = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&thoughts)
+        .with_context(|| format!("open {} for the supplicant's own words", thoughts.display()))?;
+    skyward_sys::kmsg(&format!(
+        "the supplicant is started as {} -i {} -D nl80211 -c {}",
+        cfg.supplicant,
+        cfg.interface,
+        settings.display()
+    ))?;
     let mut child = Process::new(&cfg.supplicant)
         .args(["-i", &cfg.interface, "-D", "nl80211", "-c"])
         .arg(&settings)
-        .env("LD_LIBRARY_PATH", path.join(":"))
+        .env("LD_LIBRARY_PATH", &path)
         .current_dir("/")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::from(heard.try_clone()?))
+        .stderr(Stdio::from(heard))
         .spawn()
         .with_context(|| format!("start {}", cfg.supplicant))?;
     let until = Instant::now() + SOCKET_WAIT;
     while !socket.exists() {
         if let Some(status) = child.try_wait().context("look at wpa_supplicant")? {
+            say_the_supplicants_last_words(&thoughts)?;
             bail!("wpa_supplicant ended as it started: {status}");
         }
         if Instant::now() >= until {
             end(&mut child, None);
+            say_the_supplicants_last_words(&thoughts)?;
             bail!("wpa_supplicant opened no control socket in {} seconds", SOCKET_WAIT.as_secs());
         }
         thread::sleep(Duration::from_millis(100));
