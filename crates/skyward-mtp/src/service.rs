@@ -253,10 +253,11 @@ fn session(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<End
 /// One transaction: the data that comes with the command, the answer and
 /// its data, and the response.
 fn answer(port: &mut Port, r: &mut Responder, mail: &mut Mailbox, cmd: &Command) -> Result<(), Halt> {
-    let mut stop = || {
-        mail.collect();
-        mail.urgent()
-    };
+    // A transaction is not given up for what the phone has to say of the
+    // storage meanwhile: the computer is in the middle of one, and the
+    // bytes of what it sends next are read as the command after it. What
+    // the phone has to say is collected between transactions.
+    let mut stop = || false;
     let reply = match r.incoming(cmd) {
         Incoming::None => r.answer(cmd, None),
         Incoming::Dataset => {

@@ -106,6 +106,14 @@ service servicemanager /system/bin/servicemanager
     # What it says of why it ends, where a recovery has no logd to take it.
     stdio_to_kmsg
 
+# The phone's own fastbootd, which the port serves while the recovery is
+# asked to: it writes the function's descriptors as it starts and says the
+# function is ready, and init then binds the port to the controller.
+service fastbootd /system/bin/fastbootd
+    disabled
+    group system
+    seclabel u:r:recovery:s0
+
 service ueventd /system/bin/ueventd
     critical
     seclabel u:r:recovery:s0

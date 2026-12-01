@@ -32,9 +32,18 @@ on fs
     mount functionfs adb /dev/usb-ffs/adb rmode=0770,fmode=0660,uid=2000,gid=2000,no_disconnect=1
 
     # File transfer's function, which Skyward writes the descriptors of as
-    # the port goes to it.
+    # the port goes to it. Its place in the gadget is made here, where the
+    # gadget is: a file transfer's rules run before the gadget exists.
+    mkdir /config/usb_gadget/g1/functions/ffs.mtp
     mkdir /dev/usb-ffs/mtp 0770 root root
     mount functionfs mtp /dev/usb-ffs/mtp rmode=0770,fmode=0660,uid=0,gid=0
+
+    # Fastboot's function, whose descriptors the phone's own fastbootd
+    # writes as it starts: it is started only when the recovery serves
+    # fastboot, and says it is ready once the function has them.
+    mkdir /config/usb_gadget/g1/functions/ffs.fastboot
+    mkdir /dev/usb-ffs/fastboot 0770 system system
+    mount functionfs fastboot /dev/usb-ffs/fastboot rmode=0770,fmode=0660,uid=1000,gid=1000
 
 # The older gadget the kernel also keeps, which the phone's own recovery
 # brings adb up on: a kernel whose configfs gadget does not take this port
@@ -49,6 +58,10 @@ on property:sys.usb.configfs=0
     write /sys/class/android_usb/android0/iSerial skyward
 
 on property:sys.usb.config=adb && property:sys.usb.configfs=1
+    # As for fastboot: the property that says a function is ready is cleared
+    # before the program that writes the descriptors is started, so the port
+    # is never bound to a function that has none yet.
+    setprop sys.usb.ffs.ready 0
     write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration adb
     write /config/usb_gadget/g1/idProduct 0x2769
     symlink /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f1
@@ -61,12 +74,28 @@ on property:sys.usb.ffs.ready=1 && property:sys.usb.config=adb && property:sys.u
     write /config/usb_gadget/g1/UDC ${sys.usb.controller}
     setprop sys.usb.state adb
 
+on property:sys.usb.config=fastboot && property:sys.usb.configfs=1
+    # What stays of the last configuration goes first: the property that says
+    # a function is ready is what init binds the port on, and one left set by
+    # adbd would have it bound before fastbootd has written its descriptors.
+    setprop sys.usb.ffs.ready 0
+    write /config/usb_gadget/g1/idProduct 0x4EE0
+    write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration fastboot
+    symlink /config/usb_gadget/g1/functions/ffs.fastboot /config/usb_gadget/g1/configs/b.1/f1
+    start fastbootd
+
+on property:sys.usb.ffs.ready=1 && property:sys.usb.config=fastboot && property:sys.usb.configfs=1
+    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
+    setprop sys.usb.state fastboot
+
 on property:sys.usb.config=none && property:sys.usb.configfs=1
-    # adbd's function goes with adbd, and the property that says it is ready
-    # with it: the next configuration waits for adbd to say so again.
+    # adbd's and fastboot's functions go with the programs that serve them,
+    # and the property that says one is ready with it: the next
+    # configuration waits for its program to say so again.
     setprop sys.usb.ffs.ready 0
     rm /config/usb_gadget/g1/configs/b.1/f1
     stop adbd
+    stop fastbootd
     setprop sys.usb.state none
 
 # The port on the gadget the kernel has always had: the phone's own recovery
@@ -85,7 +114,15 @@ on property:sys.usb.config=mtp,adb && property:sys.usb.configfs=0
     start adbd
     setprop sys.usb.state mtp,adb
 
+on property:sys.usb.config=fastboot && property:sys.usb.configfs=0
+    write /sys/class/android_usb/android0/idProduct 4EE0
+    write /sys/class/android_usb/android0/functions fastboot
+    write /sys/class/android_usb/android0/enable 1
+    start fastbootd
+    setprop sys.usb.state fastboot
+
 on property:sys.usb.config=none && property:sys.usb.configfs=0
     write /sys/class/android_usb/android0/enable 0
     stop adbd
+    stop fastbootd
     setprop sys.usb.state none

@@ -56,7 +56,22 @@ pub fn in_place(config: &str) -> bool {
         }
         _ => {
             let bound = std::fs::read_to_string(GADGET_UDC).unwrap_or_default();
-            !bound.trim().is_empty() && config.split(',').all(|f| Path::new(&format!("{GADGET_CONFIG}/{}", named(f))).exists())
+            if bound.trim().is_empty() {
+                return false;
+            }
+            // A function of a configuration is a link named f1, f2 and so on,
+            // pointing at the function's folder: the link's own name says
+            // which place it takes, not which function it carries.
+            let carried: Vec<String> = std::fs::read_dir(GADGET_CONFIG)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+                        .filter_map(|to| to.file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            config.split(',').all(|f| carried.iter().any(|has| *has == named(f)))
         }
     }
 }
@@ -139,6 +154,13 @@ pub fn ensure(config: &str, timeout: Duration) -> Result<String> {
             if prop("sys.usb.configfs").as_deref() == Some("0") {
                 return Err(e);
             }
+            // The older gadget is the one the kernel has always had, and a
+            // kernel that has none leaves nothing here to write: a port is
+            // then told why rather than taken from a gadget that did take it.
+            ensure!(
+                Path::new(&format!("{OLDER}/enable")).exists(),
+                "the gadget made from configfs took no port, and this kernel has no older one: {before}"
+            );
             set_prop("sys.usb.configfs", "0")?;
             set_prop("sys.usb.config", "none")?;
             thread::sleep(Duration::from_millis(200));

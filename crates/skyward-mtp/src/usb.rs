@@ -7,7 +7,7 @@
 use crate::codes::{container, request, response};
 use crate::dataset::{self, Header, HEADER};
 use anyhow::{Context, Result};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem::size_of;
@@ -23,6 +23,19 @@ const EP_IN: &str = "/dev/usb-ffs/mtp/ep1";
 const EP_OUT: &str = "/dev/usb-ffs/mtp/ep2";
 /// Interrupt in, the events.
 const EP_EVENT: &str = "/dev/usb-ffs/mtp/ep3";
+
+/// How long the port waits for the function or the phone before it looks
+/// at what came of its requests again.
+const WAIT_MS: libc::c_int = 500;
+
+/// How much one asynchronous request moves: the endpoints take requests of
+/// this size, and a request larger than what one batch holds is not taken
+/// at all. Android's own MTP moves a file in requests of this size, a batch
+/// of them at a time.
+const AIO_BUF_LEN: usize = 16384;
+
+/// How many requests one submit holds, and what one transfer is cut into.
+const AIO_BUFS_MAX: usize = 128;
 
 /// How much one transfer of a file moves: two of these take turns, one on
 /// the bus while the other is read from the file or written to it.
@@ -74,6 +87,188 @@ const ENDPOINT_DESC: libc::c_ulong = 0x8009_6782;
 const IOCB_CMD_PREAD: u16 = 0;
 const IOCB_CMD_PWRITE: u16 = 1;
 const IOCB_FLAG_RESFD: u32 = 1;
+
+/// struct iocb, as linux/aio_abi.h lays it out.
+#[derive(Debug, Default)]
+#[repr(C)]
+struct Iocb {
+    data: u64,
+    key: u32,
+    rw_flags: i32,
+    opcode: u16,
+    reqprio: i16,
+    fildes: u32,
+    buf: u64,
+    nbytes: u64,
+    offset: i64,
+    reserved2: u64,
+    flags: u32,
+    resfd: u32,
+}
+
+/// struct io_event.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct IoEvent {
+    data: u64,
+    obj: u64,
+    res: i64,
+    res2: i64,
+}
+
+const _: () = assert!(size_of::<Iocb>() == 64);
+const _: () = assert!(size_of::<IoEvent>() == 32);
+
+/// One transfer on the wire: the requests it went in as, and what has come
+/// of them so far.
+struct Batch {
+    iocbs: Vec<Box<Iocb>>,
+    left: usize,
+    moved: i64,
+    error: Option<io::Error>,
+}
+
+/// The kernel's asynchronous I/O: a transfer is one submit of requests the
+/// endpoints take, each end told through an eventfd, and the batch that end
+/// belongs to.
+struct Aio {
+    ctx: libc::c_ulong,
+    done: OwnedFd,
+    flying: BTreeMap<u64, Batch>,
+    next: u64,
+}
+
+impl Aio {
+    fn new() -> io::Result<Aio> {
+        let mut ctx: libc::c_ulong = 0;
+        if unsafe { libc::syscall(libc::SYS_io_setup, AIO_BUFS_MAX as libc::c_long, &mut ctx) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            let e = io::Error::last_os_error();
+            unsafe { libc::syscall(libc::SYS_io_destroy, ctx) };
+            return Err(e);
+        }
+        Ok(Aio { ctx, done: unsafe { OwnedFd::from_raw_fd(fd) }, flying: BTreeMap::new(), next: 1 })
+    }
+
+    /// Start moving `len` bytes at `buf` over `fd`, in requests of the size
+    /// the endpoints take, all of them in one submit; the key the batch
+    /// comes back with.
+    ///
+    /// # Safety
+    /// The bytes at `buf` stay in place until the batch has ended.
+    unsafe fn submit(&mut self, fd: RawFd, buf: *mut u8, len: usize, write: bool) -> io::Result<u64> {
+        let key = self.next;
+        self.next += 1;
+        // A read is one request: the computer ends it with a short packet,
+        // and the requests after the one that ends hold nothing and would
+        // never come back. A write is a request per buffer, and all of them
+        // are moved.
+        let mut iocbs: Vec<Box<Iocb>> = Vec::new();
+        let mut at = 0;
+        if !write && len > 0 {
+            let piece = len.min(AIO_BUF_LEN);
+            iocbs.push(Box::new(iocb(key, fd, buf, piece, write, self.done.as_raw_fd())));
+        }
+        while write && at < len {
+            let piece = (len - at).min(AIO_BUF_LEN);
+            iocbs.push(Box::new(iocb(key, fd, unsafe { buf.add(at) }, piece, write, self.done.as_raw_fd())));
+            at += piece;
+        }
+        if iocbs.is_empty() {
+            // A packet of nothing, which ends a data phase whose last
+            // packet was full.
+            iocbs.push(Box::new(iocb(key, fd, buf, 0, write, self.done.as_raw_fd())));
+        }
+        let count = iocbs.len();
+        let mut list: Vec<*mut Iocb> = iocbs.iter_mut().map(|b| &mut **b as *mut Iocb).collect();
+        let submitted = unsafe { libc::syscall(libc::SYS_io_submit, self.ctx, count as libc::c_long, list.as_mut_ptr()) };
+        if submitted != count as libc::c_long {
+            let e = if submitted < 0 { io::Error::last_os_error() } else { io::Error::other("the kernel took some of the requests, not all") };
+            for iocb in &mut iocbs {
+                let mut res = IoEvent::default();
+                unsafe { libc::syscall(libc::SYS_io_cancel, self.ctx, &mut **iocb as *mut Iocb, &mut res) };
+            }
+            return Err(e);
+        }
+        self.flying.insert(key, Batch { iocbs, left: count, moved: 0, error: None });
+        Ok(key)
+    }
+
+    /// The batches that ended since last asked: each key, and the bytes it
+    /// moved or the error it ended with.
+    fn reap(&mut self) -> io::Result<Vec<(u64, io::Result<i64>)>> {
+        let mut count = 0u64;
+        unsafe { libc::read(self.done.as_raw_fd(), (&mut count as *mut u64).cast(), 8) };
+        let mut out = Vec::new();
+        let mut events = [IoEvent::default(); 32];
+        loop {
+            let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            let n = unsafe { libc::syscall(libc::SYS_io_getevents, self.ctx, 0, events.len() as libc::c_long, events.as_mut_ptr(), &zero) };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            for ev in &events[..n as usize] {
+                let Some(batch) = self.flying.get_mut(&ev.data) else { continue };
+                batch.left = batch.left.saturating_sub(1);
+                if ev.res < 0 {
+                    if batch.error.is_none() {
+                        batch.error = Some(io::Error::from_raw_os_error(-ev.res as i32));
+                    }
+                } else {
+                    batch.moved += ev.res;
+                }
+                if batch.left == 0 {
+                    let done = self.flying.remove(&ev.data).expect("the batch was in flight");
+                    out.push((ev.data, match done.error {
+                        Some(e) => Err(e),
+                        None => Ok(done.moved),
+                    }));
+                }
+            }
+            if (n as usize) < events.len() {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// Ask the batch to end at once; its end comes as any other's does, and
+    /// the kernel is told to expect it.
+    fn cancel(&mut self, key: u64) {
+        let Some(batch) = self.flying.get_mut(&key) else { return };
+        for iocb in &mut batch.iocbs {
+            let mut res = IoEvent::default();
+            unsafe { libc::syscall(libc::SYS_io_cancel, self.ctx, &mut **iocb as *mut Iocb, &mut res) };
+        }
+    }
+}
+
+impl Drop for Aio {
+    /// Waits for the requests still in flight.
+    fn drop(&mut self) {
+        unsafe { libc::syscall(libc::SYS_io_destroy, self.ctx) };
+    }
+}
+
+/// One request of a batch.
+fn iocb(key: u64, fd: RawFd, buf: *mut u8, len: usize, write: bool, done: RawFd) -> Iocb {
+    Iocb {
+        data: key,
+        opcode: if write { IOCB_CMD_PWRITE } else { IOCB_CMD_PREAD },
+        fildes: fd as u32,
+        buf: buf as u64,
+        nbytes: len as u64,
+        flags: IOCB_FLAG_RESFD,
+        resfd: done as u32,
+        ..Iocb::default()
+    }
+}
 
 #[derive(IntoBytes, Immutable)]
 #[repr(C)]
@@ -272,132 +467,6 @@ fn strings() -> Strings {
     }
 }
 
-/// struct iocb, laid out little-endian.
-#[derive(Debug, Default)]
-#[repr(C)]
-struct Iocb {
-    data: u64,
-    key: u32,
-    rw_flags: i32,
-    opcode: u16,
-    reqprio: i16,
-    fildes: u32,
-    buf: u64,
-    nbytes: u64,
-    offset: i64,
-    reserved2: u64,
-    flags: u32,
-    resfd: u32,
-}
-
-/// struct io_event.
-#[derive(Clone, Copy, Debug, Default)]
-#[repr(C)]
-struct IoEvent {
-    data: u64,
-    obj: u64,
-    res: i64,
-    res2: i64,
-}
-
-const _: () = assert!(size_of::<Iocb>() == 64);
-const _: () = assert!(size_of::<IoEvent>() == 32);
-
-/// The kernel's asynchronous I/O: requests on the endpoints that end on
-/// their own time, each end told through an eventfd.
-struct Aio {
-    ctx: libc::c_ulong,
-    done: OwnedFd,
-    /// The requests in flight, by the key their ends come back with.
-    flying: HashMap<u64, Box<Iocb>>,
-    next: u64,
-}
-
-impl Aio {
-    fn new() -> io::Result<Aio> {
-        let mut ctx: libc::c_ulong = 0;
-        if unsafe { libc::syscall(libc::SYS_io_setup, 16, &mut ctx) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        if fd < 0 {
-            let e = io::Error::last_os_error();
-            unsafe { libc::syscall(libc::SYS_io_destroy, ctx) };
-            return Err(e);
-        }
-        Ok(Aio { ctx, done: unsafe { OwnedFd::from_raw_fd(fd) }, flying: HashMap::new(), next: 1 })
-    }
-
-    /// Start moving `len` bytes at `buf` over `fd`; the key its end comes
-    /// with.
-    ///
-    /// # Safety
-    /// The bytes at `buf` stay in place until the request has ended.
-    unsafe fn submit(&mut self, fd: RawFd, buf: *mut u8, len: usize, write: bool) -> io::Result<u64> {
-        let key = self.next;
-        self.next += 1;
-        let mut iocb = Box::new(Iocb {
-            data: key,
-            opcode: if write { IOCB_CMD_PWRITE } else { IOCB_CMD_PREAD },
-            fildes: fd as u32,
-            buf: buf as u64,
-            nbytes: len as u64,
-            flags: IOCB_FLAG_RESFD,
-            resfd: self.done.as_raw_fd() as u32,
-            ..Iocb::default()
-        });
-        let mut list = [&mut *iocb as *mut Iocb];
-        if unsafe { libc::syscall(libc::SYS_io_submit, self.ctx, 1, list.as_mut_ptr()) } != 1 {
-            return Err(io::Error::last_os_error());
-        }
-        self.flying.insert(key, iocb);
-        Ok(key)
-    }
-
-    /// The requests that ended since last asked: each key and its result,
-    /// the bytes moved or an error number below zero.
-    fn ended(&mut self) -> io::Result<Vec<(u64, i64)>> {
-        let mut count = 0u64;
-        unsafe { libc::read(self.done.as_raw_fd(), (&mut count as *mut u64).cast(), 8) };
-        let mut out = Vec::new();
-        let mut events = [IoEvent::default(); 16];
-        loop {
-            let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-            let n = unsafe { libc::syscall(libc::SYS_io_getevents, self.ctx, 0, events.len(), events.as_mut_ptr(), &zero) };
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(e);
-            }
-            for ev in &events[..n as usize] {
-                self.flying.remove(&ev.data);
-                out.push((ev.data, ev.res));
-            }
-            if (n as usize) < events.len() {
-                return Ok(out);
-            }
-        }
-    }
-
-    /// Ask the request to end at once; its end comes as any other's does.
-    fn cancel(&mut self, key: u64) {
-        let Some(iocb) = self.flying.get_mut(&key) else { return };
-        let mut result = IoEvent::default();
-        // The kernel answers that cancelling is under way; a request that
-        // ended meanwhile is not found, and its end is on the way already.
-        unsafe { libc::syscall(libc::SYS_io_cancel, self.ctx, &mut **iocb as *mut Iocb, &mut result) };
-    }
-}
-
-impl Drop for Aio {
-    /// Waits for every request still in flight.
-    fn drop(&mut self) {
-        unsafe { libc::syscall(libc::SYS_io_destroy, self.ctx) };
-    }
-}
-
 /// Why a transfer did not end as asked.
 #[derive(Debug)]
 pub enum Halt {
@@ -460,8 +529,8 @@ pub struct Port {
     bulk_in: File,
     bulk_out: File,
     event_in: File,
-    aio: Aio,
     ep0: File,
+    aio: Aio,
     /// Readable while the phone has something to ask of the function.
     wake: RawFd,
     /// The computer has configured the function, so its endpoints work.
@@ -578,8 +647,11 @@ impl Port {
         let into_device = ev.request_type & DIR_IN == 0;
         match (class, ev.request) {
             (true, request::CANCEL | request::RESET) if into_device => {
+                // What comes with the cancelling is not asked for: a
+                // computer that breaks the request off leaves none of it,
+                // and the port goes on serving what came before.
                 let mut data = vec![0u8; length];
-                (&self.ep0).read_exact(&mut data)?;
+                let _ = (&self.ep0).read(&mut data);
                 Ok(Some(Control::Cancel))
             }
             (true, request::GET_DEVICE_STATUS) if !into_device => {
@@ -606,7 +678,11 @@ impl Port {
                 note(&format!("took control request {:#04x} of type {:#04x}, {length} bytes", ev.request, ev.request_type));
                 let mut data = vec![0u8; length];
                 if into_device {
-                    (&self.ep0).read_exact(&mut data)?;
+                    // The bytes of a request the port does not know are
+                    // taken as they come: a computer that sends fewer
+                    // breaks its own request off, and the port is not to
+                    // end with it.
+                    let _ = (&self.ep0).read(&mut data);
                 } else {
                     (&self.ep0).write_all(&data)?;
                 }
@@ -624,12 +700,18 @@ impl Port {
         Ok(usize::from(u16::from_le_bytes([desc[4], desc[5]]) & 0x7ff))
     }
 
-    /// Start moving `len` bytes at `buf`, to the computer with `write`.
+    /// The endpoint that carries `write`'s direction.
+    fn bulk(&self, write: bool) -> RawFd {
+        if write { self.bulk_in.as_raw_fd() } else { self.bulk_out.as_raw_fd() }
+    }
+
+    /// Start moving `len` bytes at `buf` over `fd`, in one submit of
+    /// requests the endpoints take, and the key the batch is waited for
+    /// with.
     ///
     /// # Safety
-    /// The bytes at `buf` stay in place until the request has ended.
-    unsafe fn start(&mut self, buf: *mut u8, len: usize, write: bool) -> Result<u64, Halt> {
-        let fd = if write { self.bulk_in.as_raw_fd() } else { self.bulk_out.as_raw_fd() };
+    /// The bytes at `buf` stay in place until the batch has ended.
+    unsafe fn start(&mut self, fd: RawFd, buf: *mut u8, len: usize, write: bool) -> Result<u64, Halt> {
         match unsafe { self.aio.submit(fd, buf, len, write) } {
             Ok(key) => Ok(key),
             Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::ESHUTDOWN)) => {
@@ -667,25 +749,30 @@ impl Port {
     fn finish(&mut self, key: u64, also: Option<RawFd>) -> Result<Result<i64, Interrupted>, Halt> {
         loop {
             let mut result = None;
-            for (k, res) in self.aio.ended()? {
-                if k == key {
-                    result = Some(res);
-                } else if self.event.as_ref().is_some_and(|(e, _)| *e == k) {
-                    self.event = None;
-                    self.next_event()?;
+            for (k, res) in self.aio.reap()? {
+                match &res {
+                    _ if k == key => result = Some(res),
+                    _ if self.event.as_ref().is_some_and(|(e, _)| *e == k) => {
+                        self.event = None;
+                        self.next_event()?;
+                    }
+                    _ => {}
                 }
             }
             if let Some(res) = result {
-                return Ok(Ok(res));
+                return match res {
+                    Ok(moved) => Ok(Ok(moved)),
+                    Err(e) => Err(Halt::Aborted(e)),
+                };
             }
-            // poll passes over a descriptor below zero.
             let mut fds = [
                 libc::pollfd { fd: self.aio.done.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: self.ep0.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: self.wake, events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: also.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
             ];
-            if unsafe { libc::poll(fds.as_mut_ptr(), 4, -1) } < 0 {
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), 4, WAIT_MS) };
+            if ready < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() == ErrorKind::Interrupted {
                     continue;
@@ -714,18 +801,13 @@ impl Port {
     fn abort(&mut self, key: u64, stall: bool) -> io::Result<()> {
         self.aio.cancel(key);
         while self.aio.flying.contains_key(&key) {
-            let mut fds = [libc::pollfd { fd: self.aio.done.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
-            if unsafe { libc::poll(fds.as_mut_ptr(), 1, -1) } < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() != ErrorKind::Interrupted {
-                    return Err(e);
-                }
-            }
-            for (k, _) in self.aio.ended()? {
+            for (k, _) in self.aio.reap()? {
                 if self.event.as_ref().is_some_and(|(e, _)| *e == k) {
                     self.event = None;
                 }
             }
+            let mut fds = [libc::pollfd { fd: self.aio.done.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+            unsafe { libc::poll(fds.as_mut_ptr(), 1, WAIT_MS) };
         }
         if stall {
             self.halt();
@@ -787,7 +869,8 @@ impl Port {
 
     fn transfer(&mut self, buf: &mut [u8], write: bool, stop: &mut dyn FnMut() -> bool) -> Result<usize, Halt> {
         // Safety: `buf` is borrowed until the wait has seen the request end.
-        let key = unsafe { self.start(buf.as_mut_ptr(), buf.len(), write)? };
+        let fd = self.bulk(write);
+        let key = unsafe { self.start(fd, buf.as_mut_ptr(), buf.len(), write)? };
         self.wait(key, stop)
     }
 
@@ -802,7 +885,8 @@ impl Port {
                 None => {
                     let mut buf = Box::new([0u8; COMMAND_MAX]);
                     // Safety: the box is kept with the request until it ends.
-                    let key = unsafe { self.start(buf.as_mut_ptr(), COMMAND_MAX, false)? };
+                    let fd = self.bulk(false);
+                    let key = unsafe { self.start(fd, buf.as_mut_ptr(), COMMAND_MAX, false)? };
                     self.reading = Some((key, buf));
                     key
                 }
@@ -899,7 +983,8 @@ impl Port {
             };
             // Safety: `this` stays put until the wait, or giving the
             // request up, has seen it end.
-            let key = unsafe { self.start(this.as_mut_ptr(), len, true)? };
+            let fd = self.bulk_in.as_raw_fd();
+            let key = unsafe { self.start(fd, this.as_mut_ptr(), len, true)? };
             let next = if at < end {
                 match fill(other, 0, &mut at) {
                     Ok(n) => n,
@@ -979,7 +1064,8 @@ impl Port {
                 };
                 // Safety: the other buffer stays put until the wait below,
                 // or giving the request up, has seen it end.
-                Some((unsafe { self.start(bufs[1 - cur].as_mut_ptr(), asked, false)? }, asked))
+                let fd = self.bulk(false);
+                Some((unsafe { self.start(fd, bufs[1 - cur].as_mut_ptr(), asked, false)? }, asked))
             } else {
                 None
             };
@@ -1017,16 +1103,16 @@ impl Port {
         let mut boxed = Box::new(bytes);
         let fd = self.event_in.as_raw_fd();
         // Safety: the box goes with the request and is kept until it ends.
-        match unsafe { self.aio.submit(fd, boxed.as_mut_ptr(), boxed.len(), true) } {
+        match unsafe { self.start(fd, boxed.as_mut_ptr(), boxed.len(), true) } {
             Ok(key) => {
                 self.event = Some((key, boxed));
                 Ok(())
             }
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::ESHUTDOWN)) => {
+            Err(Halt::Disconnected) => {
                 self.events.clear();
                 Ok(())
             }
-            Err(e) => Err(e),
+            Err(e) => Err(io::Error::other(format!("{e:?}"))),
         }
     }
 

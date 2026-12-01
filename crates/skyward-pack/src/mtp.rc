@@ -1,10 +1,10 @@
 # File transfer: an MTP function beside adb. Skyward serves the function
 # itself; once it has written the descriptors it sets sys.usb.ffs.mtp.ready,
 # and with adbd ready too, init binds the two together.
-on fs && property:sys.usb.configfs=1
-    mkdir /config/usb_gadget/g1/functions/ffs.mtp
-    mkdir /dev/usb-ffs/mtp 0770 root root
-    mount functionfs mtp /dev/usb-ffs/mtp rmode=0770,fmode=0660,uid=0,gid=0
+# The function and its folder are made by the recovery's own USB rules, which
+# run after the gadget is there: a file transfer's rules alone would make
+# them before the gadget, and the folder the function is put in would not
+# exist yet.
 
 # adbd is started for every configuration it is part of: its function has
 # no descriptors until it runs, and the port binds with the function on it.
