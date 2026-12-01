@@ -85,8 +85,27 @@ pub fn describe() -> String {
     let bound = read(GADGET_UDC);
     let port = read(&format!("{CONTROLLERS}/{controller}/state"));
     let older = read(&format!("{OLDER}/enable"));
+    // What the functions of the configfs gadget are, and what a program's
+    // function was given: a program that never says it is ready leaves the
+    // port unbound, and which of the two is missing is what tells why.
+    let named = |at: &str| {
+        let mut names: Vec<String> = std::fs::read_dir(at)
+            .map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        names.sort();
+        names.join(",")
+    };
+    let functions = named("/config/usb_gadget/g1/functions");
+    let mut given = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/dev/usb-ffs") {
+        let mut dirs: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        dirs.sort();
+        for dir in dirs {
+            given.push(format!("{dir}:{}", named(&format!("/dev/usb-ffs/{dir}"))));
+        }
+    }
     format!(
-        "asked {}, said {}, configfs {}, controller {controller}, adbd {}, file transfer {}, bound to {}, port {}, older gadget enable {}",
+        "asked {}, said {}, configfs {}, controller {controller}, adbd {}, file transfer {}, bound to {}, port {}, older gadget enable {}, functions {}, given {}",
         asked("sys.usb.config"),
         asked("sys.usb.state"),
         asked("sys.usb.configfs"),
@@ -95,6 +114,8 @@ pub fn describe() -> String {
         if bound.is_empty() { "nothing" } else { bound.as_str() },
         if port.is_empty() { "unread" } else { port.as_str() },
         if older.is_empty() { "unread" } else { older.as_str() },
+        if functions.is_empty() { "none" } else { functions.as_str() },
+        if given.is_empty() { "nothing".to_string() } else { given.join(" ") },
     )
 }
 
