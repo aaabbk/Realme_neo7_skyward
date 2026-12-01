@@ -10,7 +10,7 @@ mod assemble;
 mod avb;
 mod described;
 
-use skyward_bootimg::{BootImage, Ramdisk};
+use skyward_bootimg::{listed, BootImage, Ramdisk, Table, VendorBoot};
 
 /// Builds Skyward recovery images from a device's own stock images.
 #[derive(Parser)]
@@ -105,6 +105,27 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Print the device trees a table holds, or write one of them out. A
+    /// vendor_boot's device tree section and a phone's dtbo partition are
+    /// tables of one kind, and the trees in them are what a bootloader
+    /// merges into the tree the kernel is started from.
+    Dtb {
+        /// The image to read: a vendor_boot, a dtbo partition, or a single
+        /// flattened device tree.
+        #[arg(long)]
+        image: PathBuf,
+        /// Which tree of the table to write, counting from zero.
+        #[arg(long, default_value_t = 0)]
+        entry: usize,
+        /// The board whose tree to write, where the table says which board
+        /// each of its trees is for: the bootloader matches the phone it
+        /// runs on against it.
+        #[arg(long)]
+        board: Option<u32>,
+        /// Where to write it. Without it, the table is listed.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Build the recovery fragment of a phone's vendor_boot: a recovery of
     /// our own, made of files taken out of the stock image's ramdisks, in
     /// place of the phone maker's recovery. A phone without a recovery
@@ -135,6 +156,11 @@ enum Cmd {
         /// The USB function adb reaches the recovery on.
         #[arg(long = "usb-rc")]
         usb_rc: PathBuf,
+        /// A flattened device tree to start the kernel from, in place of
+        /// the one the stock image carries: a tree already merged with the
+        /// overlays the phone's own system is started from.
+        #[arg(long)]
+        dtb: Option<PathBuf>,
         /// The UI typeface.
         #[arg(long)]
         font: PathBuf,
@@ -144,6 +170,10 @@ enum Cmd {
         /// The monospaced typeface's licence, which goes with it.
         #[arg(long)]
         mono_license: PathBuf,
+        /// What the kernel is asked for besides what the bootloader asks it,
+        /// such as a longer kernel log: log_buf_len=20M.
+        #[arg(long = "cmdline-append")]
+        cmdline: Option<String>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -215,9 +245,35 @@ fn main() -> Result<()> {
             let bytes = img.to_bytes()?;
             write(&out, &img, &avb::footed(&bytes, "recovery", size, &Sha256::digest(&bytes))?)
         }
-        Cmd::VendorBoot { stock, binary, system_init, config, font, mono, mono_license, manifest, init_rc, usb_rc, out } => {
+        Cmd::Dtb { image, entry, board, out } => {
+            let mut bytes = std::fs::read(&image).with_context(|| format!("read {}", image.display()))?;
+            // A vendor_boot keeps its table in the section a bootloader reads
+            // before it starts the kernel, not at the image's start.
+            if bytes.starts_with(b"VNDRBOOT") {
+                bytes = VendorBoot::parse(&bytes).with_context(|| format!("read {}", image.display()))?.dtb().to_vec();
+            }
+            let table = Table::parse(&bytes).with_context(|| format!("read {}", image.display()))?;
+            match out {
+                Some(out) => {
+                    let entry = match board {
+                        Some(board) => table.trees.iter().position(|tree| tree.board == board).with_context(|| {
+                            format!("{} holds no tree for board {board}: {}", image.display(), listed(&table).trim_end())
+                        })?,
+                        None => entry,
+                    };
+                    let tree = table.tree(entry).with_context(|| format!("take tree {entry} of {}", image.display()))?;
+                    std::fs::write(&out, tree).with_context(|| format!("write {}", out.display()))?;
+                    println!("wrote {} (a {} byte tree)", out.display(), tree.len());
+                }
+                None => println!("{} holds {} tree(s):\n{}", image.display(), table.trees.len(), listed(&table)),
+            }
+            Ok(())
+        }
+        Cmd::VendorBoot { stock, binary, system_init, config, font, mono, mono_license, manifest, init_rc, usb_rc, cmdline, dtb, out } => {
             skyward_config::DeviceConfig::load(&config)?;
             let built = assemble::build(&assemble::Recovery {
+                cmdline,
+                dtb: dtb.as_deref(),
                 stock: &stock,
                 binary: &binary,
                 system_init: &system_init,

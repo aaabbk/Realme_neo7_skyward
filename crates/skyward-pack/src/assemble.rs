@@ -11,6 +11,7 @@ use sha2::Digest;
 use skyward_bootimg::{Ramdisk, VendorBoot, RECOVERY};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use crate::avb;
@@ -30,6 +31,12 @@ pub struct Manifest {
     /// is every library it names, until every one is there.
     #[serde(default)]
     pub closure: Vec<String>,
+    /// Files the closure would take that are left to the platform fragment,
+    /// which the kernel unpacks first: a phone's ramdisks may carry two
+    /// builds of a library, and the one this recovery would put in place is
+    /// not always the one the platform's own programs are built against.
+    #[serde(default)]
+    pub omit: Vec<String>,
     /// Lines added to the stock recovery's `prop.default`.
     #[serde(default)]
     pub prop_append: Vec<String>,
@@ -114,16 +121,48 @@ fn put(pool: &Pool, rd: &mut Ramdisk, name: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Put every file of the folder `from` under `to`, the folders among them
+/// kept as they are: a program keeps the mode it has, and any other file is
+/// read by all and written by none.
+fn put_tree(rd: &mut Ramdisk, from: &Path, to: &str, mode: Option<u32>) -> Result<()> {
+    let mut folders = vec![(from.to_path_buf(), to.to_string())];
+    while let Some((dir, at)) = folders.pop() {
+        for entry in fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+            let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let held = format!("{at}/{name}");
+            let kind = entry.metadata().with_context(|| format!("look at {}", path.display()))?;
+            if kind.is_dir() {
+                folders.push((path, held));
+                continue;
+            }
+            let data = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+            let mode = mode.unwrap_or(match kind.permissions().mode() & 0o111 {
+                0 => 0o644,
+                _ => 0o755,
+            });
+            rd.add(&held, mode, data)?;
+        }
+    }
+    Ok(())
+}
+
 /// Take `root` and every library it names, and theirs, until they are all
 /// there: a recovery that cannot load a library it needs does not start.
-fn closure(pool: &Pool, rd: &mut Ramdisk, root: &str) -> Result<()> {
+fn closure(pool: &Pool, rd: &mut Ramdisk, root: &str, omit: &[String]) -> Result<()> {
     let mut pending: Vec<String> = vec![root.to_string()];
     let mut seen = BTreeSet::new();
     while let Some(name) = pending.pop() {
         if !seen.insert(name.clone()) {
             continue;
         }
-        let data = put(pool, rd, &name)?;
+        // What is left to the platform fragment is read here all the same:
+        // the libraries it names are the recovery's to take.
+        let data = match omit.contains(&name) {
+            true => pool.get(&name).with_context(|| format!("{name} is in none of the stock image's ramdisks"))?.data.clone(),
+            false => put(pool, rd, &name)?,
+        };
         for library in needed(&data).with_context(|| format!("read the libraries {name} names"))? {
             match pool.library(&library) {
                 Some(found) => pending.push(found),
@@ -135,6 +174,13 @@ fn closure(pool: &Pool, rd: &mut Ramdisk, root: &str) -> Result<()> {
 }
 
 pub struct Recovery<'a> {
+    /// What the kernel is asked for besides what the bootloader asks it.
+    pub cmdline: Option<String>,
+    /// The device tree the kernel is started from, where the one the image
+    /// carries is not enough: a tree the phone's own system is started from
+    /// has what the phone's overlays add, which a recovery's kernel needs
+    /// for the parts only that system brings up.
+    pub dtb: Option<&'a Path>,
     pub stock: &'a Path,
     pub binary: &'a Path,
     pub system_init: &'a Path,
@@ -152,6 +198,13 @@ pub struct Recovery<'a> {
 pub fn build(r: &Recovery) -> Result<Vec<u8>> {
     let bytes = fs::read(r.stock).with_context(|| format!("read {}", r.stock.display()))?;
     let mut image = VendorBoot::parse(&bytes).with_context(|| format!("read {}", r.stock.display()))?;
+    if let Some(text) = &r.cmdline {
+        image.append_cmdline(text)?;
+    }
+    if let Some(path) = r.dtb {
+        let fdt = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        image.set_dtb(&fdt).with_context(|| format!("write the device tree {}", path.display()))?;
+    }
     let mut pool = Pool::of(&image)?;
     let manifest = Manifest::read(r.manifest)?;
     ensure!(!manifest.take.is_empty() || !manifest.closure.is_empty(), "{} names no file to take", r.manifest.display());
@@ -179,11 +232,16 @@ pub fn build(r: &Recovery) -> Result<Vec<u8>> {
         put(&pool, &mut rd, name)?;
     }
     for root in &manifest.closure {
-        closure(&pool, &mut rd, root)?;
+        closure(&pool, &mut rd, root, &manifest.omit)?;
     }
     for file in &manifest.host {
-        let data = fs::read(&file.from).with_context(|| format!("read {}", file.from))?;
         ensure!(!file.to.starts_with('/') && file.to != "prop.default", "{} is not a path to put a file at", file.to);
+        let from = Path::new(&file.from);
+        if from.is_dir() {
+            put_tree(&mut rd, from, &file.to, file.mode)?;
+            continue;
+        }
+        let data = fs::read(from).with_context(|| format!("read {}", from.display()))?;
         rd.add(&file.to, file.mode.unwrap_or(0o644), data)?;
     }
     ensure!(pool.get("system/bin/init").is_some(), "the stock image holds no init: nothing would start");

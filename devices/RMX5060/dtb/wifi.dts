@@ -1,0 +1,44 @@
+/*
+ * The memory the WLAN keeps its transfers in, which the bootloader makes
+ * when it starts the system and leaves out when it starts a recovery: the
+ * driver is then given none, and makes no interface.
+ *
+ * The pool below is a recovery's own. Its window is one the tree the
+ * bootloader builds in a recovery has nothing in: the gap between the last
+ * block below 0x49000000 and the initrd at 0x66f00000, of which this is
+ * the first 27 MiB. It lies under 4 GiB, so a chip that addresses memory
+ * with 32 bits reaches it, and it is outside every block the bootloader
+ * knows of -- a node over one of those is fatal to it.
+ *
+ * The bootloader sets the chip's memory itself when it starts the system,
+ * so the system's own start is unchanged by this node; only a recovery is
+ * given it.
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target-path = "/reserved-memory";
+		__overlay__ {
+			wifi-reserved-memory {
+				phandle = <0x600>;
+				compatible = "shared-dma-pool";
+				reg = <0x0 0x50000000 0x0 0x1b00000>;
+				no-map;
+			};
+		};
+	};
+
+	fragment@1 {
+		target-path = "/soc/wifi@18000000";
+		__overlay__ {
+			/* The bootloader renumbers the tree's handles as it
+			 * applies its own overlays, and this one lands on
+			 * 0x9de: the node keeps its place, so the number is
+			 * the same at every start. */
+			memory-region = <0x9de>;
+		};
+	};
+};

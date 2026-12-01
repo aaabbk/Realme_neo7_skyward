@@ -39,6 +39,16 @@ const ENTRY_LEN: usize = 108;
 const ENTRY_NAME: usize = 32;
 const ENTRY_BOARDS: usize = 16;
 const RAMDISK_SIZE_AT: usize = 24;
+/// The kernel command line the bootloader adds to its own, and how long the
+/// header makes it.
+const CMDLINE_AT: usize = 28;
+const CMDLINE_LEN: usize = 2048;
+/// The device tree section's magic number: a table of trees and the
+/// overlays a bootloader matches to them, as a bootloader reads it.
+const DTBO_MAGIC: u32 = 0xD7B7_AB1E;
+/// That table's header and one entry, before the tree itself.
+const DTBO_HEAD: usize = 64;
+
 /// The legacy LZ4 framing's magic number: a fragment starts with it.
 const LZ4_LEGACY: u32 = 0x184C_2102;
 /// The most a block of the legacy framing unpacks to.
@@ -172,6 +182,27 @@ impl VendorBoot {
         &self.dtb
     }
 
+    /// Write `fdt`, a flattened device tree, in place of the tree the image
+    /// carries. The section is a table a bootloader reads a base tree and
+    /// the overlays beside it from, and the tree takes its one place in it:
+    /// a recovery whose kernel needs what the phone's own system adds to its
+    /// device tree by overlay is started from a tree that already has it.
+    pub fn set_dtb(&mut self, fdt: &[u8]) -> Result<()> {
+        const FDT_MAGIC: [u8; 4] = [0xd0, 0x0d, 0xfe, 0xed];
+        ensure!(fdt.len() > DTBO_HEAD && fdt[..4] == FDT_MAGIC, "what is written in place of the device tree does not start as one");
+        let total = u32::try_from(DTBO_HEAD + fdt.len()).context("the device tree is too long for the image")?;
+        let mut out = vec![0u8; DTBO_HEAD];
+        for (at, value) in [(0, DTBO_MAGIC), (4, total), (8, 32), (12, 32), (16, 1), (20, 32), (24, 2048), (28, 0)] {
+            out[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        for (at, value) in [(32, fdt.len() as u32), (36, DTBO_HEAD as u32), (40, 0), (44, 0)] {
+            out[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        out.extend_from_slice(fdt);
+        self.dtb = out;
+        Ok(())
+    }
+
     /// Write `compressed`, an LZ4 legacy framed cpio archive, in place of
     /// the single fragment of `kind`, every other fragment staying as it was.
     pub fn replace_fragment(&mut self, kind: u32, compressed: Vec<u8>) -> Result<()> {
@@ -186,6 +217,31 @@ impl VendorBoot {
     /// the header, each fragment one after another, the device tree blob,
     /// the table and the bootconfig, every section from the page after the
     /// one before it.
+    /// Add `text` to the command line the bootloader passes the kernel, the
+    /// header's own being added to the bootloader's: a recovery may ask the
+    /// kernel for something its own image cannot, as one keeping a longer
+    /// log keeps it for as long as the kernel runs.
+    pub fn append_cmdline(&mut self, text: &str) -> Result<()> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let at = self.header.get(CMDLINE_AT..CMDLINE_AT + CMDLINE_LEN).with_context(|| "the header holds no command line")?;
+        let mut said: Vec<&[u8]> = at.split(|b| *b == 0).next().unwrap_or_default().split(|b| *b == b' ').filter(|w| !w.is_empty()).collect();
+        if said.iter().any(|word| std::str::from_utf8(word).is_ok_and(|word| word == text)) {
+            return Ok(());
+        }
+        let mut line: Vec<u8> = said.drain(..).map(|word| word.to_vec()).collect::<Vec<_>>().join(&b' ');
+        if !line.is_empty() {
+            line.push(b' ');
+        }
+        line.extend_from_slice(text.as_bytes());
+        ensure!(line.len() < CMDLINE_LEN, "the command line would be {} bytes, longer than the {CMDLINE_LEN} the header holds", line.len());
+        self.header[CMDLINE_AT..CMDLINE_AT + CMDLINE_LEN].fill(0);
+        self.header[CMDLINE_AT..CMDLINE_AT + line.len()].copy_from_slice(&line);
+        Ok(())
+    }
+
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut header = self.header.clone();
         put_u32(&mut header, RAMDISK_SIZE_AT, 0)?;
@@ -332,6 +388,22 @@ mod tests {
         assert_eq!(back.fragments()[1].compressed, wrote);
         assert_eq!(back.dtb(), b"\xd0\x0d\xfe\xeddevice tree");
         assert_eq!(bytes.len() % 4096, 0);
+    }
+
+    #[test]
+    fn a_device_tree_is_written_in_place_of_the_one_the_image_carries() {
+        let mut img = VendorBoot::parse(&image(&frame(b"a"), &frame(b"b"))).unwrap();
+        let mut fdt = b"\xd0\x0d\xfe\xed".to_vec();
+        fdt.extend_from_slice(&[0u8; 200]);
+        img.set_dtb(&fdt).unwrap();
+        let bytes = img.to_bytes().unwrap();
+        let back = VendorBoot::parse(&bytes).unwrap();
+        assert_eq!(back.dtb().len(), DTBO_HEAD + fdt.len());
+        assert_eq!(back.dtb()[..4], DTBO_MAGIC.to_be_bytes(), "the section is the table a bootloader reads");
+        assert_eq!(back.dtb()[DTBO_HEAD..DTBO_HEAD + 4], fdt[..4], "the tree is where the table says");
+        let size = u32::from_le_bytes(bytes[DTB_SIZE_AT..DTB_SIZE_AT + 4].try_into().unwrap()) as usize;
+        assert_eq!(size, DTBO_HEAD + fdt.len(), "the header counts the table, not the tree");
+        assert!(VendorBoot::parse(&image(&frame(b"a"), &frame(b"b"))).unwrap().set_dtb(b"plain").is_err());
     }
 
     #[test]
