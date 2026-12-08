@@ -693,7 +693,7 @@ fn say_where_the_chip_keeps_its_memory() {
         return;
     };
     let node = tree.join("reserved-memory").join(name);
-    let mut said = vec![format!("{name}")];
+    let mut said = vec![name.to_string()];
     for (file, label) in [("compatible", "compatible"), ("reg", "reg"), ("size", "size"), ("alignment", "alignment")] {
         if let Some(bytes) = read(&node.join(file)) {
             let cells: Vec<String> = bytes.chunks(4).map(|c| format!("{:#x}", c.iter().fold(0u64, |acc, b| acc << 8 | u64::from(*b)))).collect();
@@ -1051,7 +1051,7 @@ fn take_up(helper: &Helper) -> Result<()> {
     let mut path: Vec<String> = helper.libraries.clone();
     path.push("/vendor/lib64".into());
     path.push("/system/lib64".into());
-    command.env("LD_LIBRARY_PATH", &path.join(":"));
+    command.env("LD_LIBRARY_PATH", path.join(":"));
     let mut child = command.spawn().with_context(|| format!("start {}", helper.path))?;
     if helper.oneshot {
         let ended = child.wait().with_context(|| format!("wait for {}", helper.path))?;

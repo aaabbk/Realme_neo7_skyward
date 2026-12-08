@@ -122,6 +122,10 @@ const _: () = assert!(size_of::<IoEvent>() == 32);
 /// One transfer on the wire: the requests it went in as, and what has come
 /// of them so far.
 struct Batch {
+    /// The requests are handed to the kernel by address and stay there until
+    /// their events come back: boxed, so that the list growing before the
+    /// submit does not move them out from under it.
+    #[allow(clippy::vec_box)]
     iocbs: Vec<Box<Iocb>>,
     left: usize,
     moved: i64,
