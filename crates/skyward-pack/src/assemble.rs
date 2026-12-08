@@ -306,7 +306,11 @@ pub fn build(r: &Recovery) -> Result<Vec<u8>> {
     image.replace_fragment(RECOVERY, compressed)?;
     let image = image.to_bytes()?;
     let size = crate::partition_size(r.stock)?;
-    let footer = avb::footed(&image, "vendor_boot", size, &sha2::Sha256::digest(&image))?;
+    // The rollback index the stock footer carries is the bar the bootloader
+    // holds this partition's image against; the phone's own vendor_boot has
+    // none to read here, and none to keep up with either.
+    let rollback_index = avb::stock_rollback_index(&fs::read(r.stock).with_context(|| format!("read {}", r.stock.display()))?).unwrap_or(0);
+    let footer = avb::footed(&image, "vendor_boot", size, &sha2::Sha256::digest(&image), rollback_index)?;
     Ok(footer)
 }
 

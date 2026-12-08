@@ -51,12 +51,6 @@ impl Mailbox {
     fn collect(&mut self) {
         self.pending.extend(self.asked.take());
     }
-
-    /// Whether what came ends a transfer under way: the storage changes, or
-    /// the service stops.
-    fn urgent(&self) -> bool {
-        self.pending.iter().any(|m| matches!(m, Message::Offer(..) | Message::Stop))
-    }
 }
 
 /// MTP served on a thread of its own.
@@ -235,7 +229,7 @@ fn session(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<End
             continue;
         };
         transaction = cmd.transaction;
-        match answer(port, r, mail, &cmd) {
+        match answer(port, r, &cmd) {
             Ok(()) => {}
             Err(Halt::Cancelled) => kmsg(&format!("mtp: the computer cancelled {:#06x}", cmd.code))?,
             Err(Halt::Stopped) => kmsg(&format!("mtp: {:#06x} stopped for the storage", cmd.code))?,
@@ -252,7 +246,7 @@ fn session(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<End
 
 /// One transaction: the data that comes with the command, the answer and
 /// its data, and the response.
-fn answer(port: &mut Port, r: &mut Responder, mail: &mut Mailbox, cmd: &Command) -> Result<(), Halt> {
+fn answer(port: &mut Port, r: &mut Responder, cmd: &Command) -> Result<(), Halt> {
     // A transaction is not given up for what the phone has to say of the
     // storage meanwhile: the computer is in the middle of one, and the
     // bytes of what it sends next are read as the command after it. What
