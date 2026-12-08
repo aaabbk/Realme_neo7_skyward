@@ -1,9 +1,12 @@
 name: Build
 
-# Every push is linted and tested, and the recovery is built for every
-# device in devices/, each image zipped. A tag starting with v publishes
-# those zips as a release, each shown as the phone it is for. Run by hand,
-# it can build for one device alone.
+# Every push is linted and tested, and the recovery is built for every phone
+# in devices/ whose recovery is a partition of its own, each image zipped. A
+# phone whose recovery is a fragment of its vendor_boot has no package to
+# take one out of — its image is made from the vendor_boot of the phone
+# itself — and is left to those who build it by hand. A tag starting with v
+# publishes those zips as a release, each shown as the phone it is for. Run
+# by hand, it can build for one device alone.
 on:
   push:
     branches: ["**"]
@@ -97,11 +100,24 @@ jobs:
         env:
           DEVICE: ${{ inputs.device }}
         run: |
+          # Only the configurations that name the stock package the recovery
+          # is taken out of are built here: one that does not is a phone
+          # whose recovery is a fragment of its vendor_boot, and no package
+          # holds one to build from.
           if [ -n "$DEVICE" ]; then
             test -f "devices/$DEVICE.toml"
+            if ! grep -q '^\[stock\]' "devices/$DEVICE.toml"; then
+              echo "::error::devices/$DEVICE.toml names no [stock]: its recovery is not built from a package"
+              exit 1
+            fi
             echo "devices=$(jq -nc --arg device "$DEVICE" '[$device]')" >> "$GITHUB_OUTPUT"
           else
-            echo "devices=$(basename -s .toml devices/*.toml | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+            listed=$(
+              for config in devices/*.toml; do
+                if grep -q '^\[stock\]' "$config"; then basename -s .toml "$config"; fi
+              done | sort
+            )
+            echo "devices=$(printf '%s\n' "$listed" | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
           fi
 
   recovery:
@@ -197,6 +213,8 @@ jobs:
         run: |
           zips=()
           for config in devices/*.toml; do
+            # A phone whose recovery is not built here has no zip to show.
+            if ! grep -q '^\[stock\]' "$config"; then continue; fi
             device=$(basename "$config" .toml)
             model=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["device"]["model"])' "$config")
             zip=$(ls images/skyward-"$GITHUB_REF_NAME"-"$device"-*.zip)
